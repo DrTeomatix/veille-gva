@@ -1,0 +1,614 @@
+#!/usr/bin/env python3
+"""Alertes Discord (ou Telegram) pour les avions speciaux attendus a Geneve (GVA/LSGG)."""
+import csv, html, io, json, math, os, re, sys, time
+import urllib.error, urllib.parse, urllib.request
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+ICI = os.path.dirname(os.path.abspath(__file__))
+ETAT = os.path.join(ICI, "etat.json")
+TZ, UTC = ZoneInfo("Europe/Zurich"), timezone.utc
+LAT, LON = 46.2381, 6.1090
+ADB = "https://aerodatabox.p.rapidapi.com"
+AERO = "https://aeroapi.flightaware.com/aeroapi"
+LIVE = "https://api.airplanes.live/v2"
+BASE_AVIONS = "https://raw.githubusercontent.com/sdr-enthusiasts/plane-alert-db/main/plane-alert-db.csv"
+CRENEAUX = [(6, 1), (12, 1), (18, 4)]   # heure locale, nombre de tranches de 12 h
+MAX_UNITES_ADB = 380                    # offre gratuite : 400 unites/mois, 2 par appel
+MAX_PAGES_AERO = 800                    # garde-fou mensuel FlightAware
+
+# Avions de particuliers volontairement exclus : seuls ces groupes civils comptent.
+CIV_OK = {"Historic", "Distinctive", "Da Comrade", "Ukraine", "Big Hello", "Aerobatic Teams",
+          "Dictator Alert", "Governments", "Other Air Forces", "Special Forces", "USAF"}
+GOV_NON = {"Police Forces", "Papers Please", "Aerial Firefighter", "Flying Doctors", "Oxcart",
+           "Dogs with Jobs", "Ptolemy would be proud", "Vanity Plate", "Bizjets", "UAV"}
+TAGS_NON = {"Billionaire", "Bad Human", "Too Much Money"}
+
+
+class ErreurSource(Exception):
+    pass
+
+
+def http(url, headers=None, data=None):
+    """Renvoie (code, octets). Ne leve que ErreurSource, sans URL (elle peut contenir un jeton)."""
+    h = {"User-Agent": "veille-gva/1.0 (usage personnel, spotting)", "Accept": "*/*"}
+    h.update(headers or {})
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h), timeout=30) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+    except Exception as e:
+        raise ErreurSource(type(e).__name__)
+
+
+def get_json(url, headers=None):
+    code, corps = http(url, headers)
+    if code == 204:
+        return {}
+    if code != 200:
+        raise ErreurSource(f"code {code}")
+    try:
+        return json.loads(corps or b"{}")
+    except ValueError:
+        raise ErreurSource("reponse illisible")
+
+
+def norm(s):
+    return re.sub(r"[^A-Z0-9]", "", (s or "").upper())
+
+
+def temps(s):
+    if not s:
+        return None
+    d = datetime.fromisoformat(s.strip().replace(" ", "T").replace("Z", "+00:00"))
+    return (d if d.tzinfo else d.replace(tzinfo=UTC)).astimezone(UTC)
+
+
+def famille(modele):
+    """Nom comparable : variantes distinguees pour les gros-porteurs, regroupees pour les moyens."""
+    m = (modele or "").upper()
+    if not m.strip():
+        return None
+    if re.search(r"A-?3(18|19|20|21)", m):
+        return "famille A320"
+    if re.search(r"A-?220|CS-?[13]00|BD-?500", m):
+        return "A220"
+    x = re.search(r"A-?3([03458]0|10)(?:[- ]?(\d{3,4}))?", m)
+    if x:
+        return f"A3{x[1]}" + (f"-{x[2]}" if x[2] else "")
+    if re.search(r"\b737", m):
+        return "famille 737"
+    x = re.search(r"\b7([0-24-8])7(?:[- ]?(\d{1,3}))?", m)
+    if x:
+        return f"7{x[1]}7" + (f"-{x[2]}" if x[2] else "")
+    if re.search(r"EMBRAER.*1[79]\d|\bE-?1[79]\d|ERJ-?1[79]\d", m):
+        return "Embraer E-Jet"
+    return re.sub(r"\s+", " ", m).strip()
+
+
+def meme(a, b):
+    return a == b or a.startswith(b + "-") or b.startswith(a + "-")
+
+
+def distance(la, lo):
+    p1, p2 = math.radians(la), math.radians(LAT)
+    a = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(math.radians(LON - lo) / 2) ** 2
+    return 6880.1 * math.asin(math.sqrt(a))   # milles nautiques
+
+
+def cap_vers_gva(la, lo):
+    p1, p2, d = math.radians(la), math.radians(LAT), math.radians(LON - lo)
+    return math.degrees(math.atan2(math.sin(d) * math.cos(p2),
+                                   math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(d))) % 360
+
+
+class Veille:
+    def __init__(self, now=None):
+        self.now = now or datetime.now(UTC)
+        self.cfg = json.load(open(os.path.join(ICI, "config.json"), encoding="utf-8"))
+        self.livrees = {norm(r["immat"]): r["livree"] for r in
+                        csv.DictReader(open(os.path.join(ICI, "livrees.csv"), encoding="utf-8")) if r["immat"]}
+        self.etat = json.load(open(ETAT, encoding="utf-8")) if os.path.exists(ETAT) else {}
+        for k in ("suivis", "obs", "pannes", "compteurs", "creneaux", "evenements"):
+            self.etat.setdefault(k, {})
+        self.par_hex, self.par_immat = {}, {}
+        self.echec_envoi = False
+
+    @property
+    def local(self):
+        return self.now.astimezone(TZ)
+
+    # ---------- outils ----------
+    def source(self, nom, f, *a):
+        """Execute une source sans bloquer les autres ; previent apres 3 echecs de suite."""
+        try:
+            r = f(*a)
+            if self.etat["pannes"].pop(nom, 0) >= 3:
+                self.message(f"✅ {nom} fonctionne à nouveau.")
+            return r
+        except (ErreurSource, KeyError, TypeError, ValueError, AttributeError) as e:
+            detail = str(e) if isinstance(e, ErreurSource) else f"format inattendu ({type(e).__name__})"
+            n = self.etat["pannes"][nom] = self.etat["pannes"].get(nom, 0) + 1
+            print(f"{nom} : {detail}")
+            if n == 3:
+                self.message(f"⚠️ {nom} ne répond plus ({html.escape(detail)}). Des avions peuvent manquer.")
+            return None
+
+    def compter(self, nom, n, maxi):
+        cle = f"{nom}-{self.local:%Y-%m}"
+        if self.etat["compteurs"].get(cle, 0) + n > maxi:
+            return False
+        self.etat["compteurs"][cle] = self.etat["compteurs"].get(cle, 0) + n
+        return True
+
+    # ---------- base des avions speciaux ----------
+    def charger_base(self):
+        code, corps = http(BASE_AVIONS)
+        if code != 200:
+            raise ErreurSource(f"code {code}")
+        for r in csv.DictReader(io.StringIO(corps.decode("utf-8-sig"))):
+            grp, cat = r["#CMPG"], r["Category"]
+            if TAGS_NON & {r["$Tag 1"], r["$#Tag 2"], r["$#Tag 3"]}:
+                continue
+            if grp == "Mil" and cat != "UAV":
+                genre = "Militaire"
+            elif grp == "Gov" and cat not in GOV_NON:
+                genre = "État / VIP"
+            elif grp == "Civ" and cat in CIV_OK:
+                genre = "État / VIP" if cat in ("Dictator Alert", "Governments") else "Avion rare"
+            else:
+                continue
+            f = {"genre": genre, "op": r["$Operator"], "type": r["$Type"], "icao": r["$ICAO Type"],
+                 "immat": r["$Registration"]}
+            self.par_hex[r["$ICAO"].upper()] = f
+            if len(norm(f["immat"])) > 3:
+                self.par_immat[norm(f["immat"])] = f
+
+    # ---------- classement ----------
+    def habitude(self, ev):
+        """(inhabituel ?, texte de l'habitude)"""
+        cie, fam = ev.get("cie_code"), famille(ev.get("type"))
+        if not cie or not fam or ev.get("cargo"):
+            return False, ""
+        obs = [(k, o) for k, o in self.etat["obs"].items() if o[0] == cie and k != ev["id"]]
+        jours = [k.rsplit("|", 1)[1] for k, _ in obs]
+        appris = len(obs) >= 8 and min(jours) <= (self.local - timedelta(days=self.cfg["apprentissage_jours"])).strftime("%Y-%m-%d")
+        if appris:
+            part = sum(meme(o[1], fam) for _, o in obs) / len(obs)
+            if part >= self.cfg["seuil_inhabituel"]:
+                return False, ""
+            vol = [o for k, o in obs if k.split("|")[0] == ev["id"].split("|")[0]]
+            top, n = Counter(o[1] for o in (vol or [o for _, o in obs])).most_common(1)[0]
+            return True, f"{top} ({100 * n // len(vol or obs)} % du temps)"
+        connus = self.cfg["habitudes"].get(cie)
+        if connus and not any(fam.startswith(c) for c in connus):
+            return True, " / ".join(connus)
+        return False, ""
+
+    def raisons(self, ev):
+        out, icao = [], (ev.get("icao") or "").upper()
+        if icao in self.cfg["types_ignores_icao"]:
+            return out
+        f = self.par_hex.get((ev.get("hex") or "").upper()) or self.par_immat.get(norm(ev.get("immat")))
+        if f and f["icao"] not in self.cfg["types_ignores_icao"]:
+            out.append((f["genre"], f["op"]))
+            ev["type"] = ev.get("type") or f["type"]
+            ev["immat"] = ev.get("immat") or f["immat"]
+        ind = re.match(r"([A-Z]{3,5})\d", norm(ev.get("indicatif")))
+        if not any(g == "Militaire" for g, _ in out) and (
+                ev.get("mil") or (ind and ind[1] in self.cfg["indicatifs_militaires"])):
+            out.append(("Militaire", ev.get("indicatif") or ""))
+        if norm(ev.get("immat")) in self.livrees:
+            out.append(("Livrée spéciale", self.livrees[norm(ev["immat"])]))
+        if icao in self.cfg["types_rares_icao"] or any(
+                re.search(r"(?<![A-Za-z0-9])(?:" + p + ")", ev.get("type") or "", re.I) for p in self.cfg["types_rares"]):
+            out.append(("Modèle rare", ev.get("type") or icao))
+        etrange, normal = self.habitude(ev)
+        if etrange:
+            out.append(("Modèle inhabituel", f"d'habitude {normal}"))
+        return out
+
+    # ---------- sources ----------
+    def lire_adb(self, debut, fin):
+        q = urllib.parse.urlencode({"direction": "Arrival", "withLeg": "false", "withCancelled": "true",
+                                    "withCodeshared": "false", "withCargo": "true", "withPrivate": "true"})
+        j = get_json(f"{ADB}/flights/airports/iata/GVA/{debut:%Y-%m-%dT%H:%M}/{fin:%Y-%m-%dT%H:%M}?{q}",
+                     {"X-RapidAPI-Key": os.environ["RAPIDAPI_KEY"], "X-RapidAPI-Host": "aerodatabox.p.rapidapi.com"})
+        evs = []
+        for a in j.get("arrivals") or []:
+            mv, av, cie = a.get("movement") or {}, a.get("aircraft") or {}, a.get("airline") or {}
+            prevu = temps((mv.get("scheduledTime") or {}).get("utc"))
+            eta = temps((mv.get("revisedTime") or {}).get("utc")) or prevu
+            if not eta:
+                continue
+            vol, num = a.get("number") or a.get("callSign") or "?", re.search(r"(\d+)\s*$", a.get("number") or "")
+            ind = a.get("callSign") or (cie["icao"] + num[1] if cie.get("icao") and num else None)
+            evs.append({"id": f"{norm(vol)}|{(prevu or eta).astimezone(TZ):%Y-%m-%d}", "src": "adb", "vol": vol,
+                        "indicatif": ind, "immat": av.get("reg"), "hex": av.get("modeS"), "type": av.get("model"),
+                        "cie": cie.get("name"), "cie_code": cie.get("iata") or cie.get("icao"),
+                        "orig": (mv.get("airport") or {}).get("name"), "eta": eta.isoformat(),
+                        "cargo": bool(a.get("isCargo")),
+                        "annule": str(a.get("status")) == "Canceled", "arrive": str(a.get("status")) == "Arrived"})
+        return evs
+
+    def programme(self):
+        """Programme des vols aux creneaux prevus (48 h le soir, 12 h le reste du jour)."""
+        if not os.environ.get("RAPIDAPI_KEY"):
+            return []
+        jour, faits = f"{self.local:%Y-%m-%d}", self.etat["creneaux"]
+        dus = [(h, n) for h, n in CRENEAUX if self.local.hour >= h and faits.get(f"{jour}-{h}", 0) < 2]
+        premier = not faits
+        if not premier and (not dus or dus[-1][0] != max(h for h, _ in CRENEAUX if self.local.hour >= h)):
+            return []
+        cles = [f"{jour}-{h}" for h, _ in CRENEAUX if self.local.hour >= h] or [f"{jour}-0"]
+        tranches, evs, ok = 4 if premier else dus[-1][1], [], True
+        debut = self.local.replace(tzinfo=None, second=0, microsecond=0)
+        for i in range(tranches):
+            if not self.compter("adb", 2, MAX_UNITES_ADB):
+                print("Quota mensuel AeroDataBox atteint")
+                break
+            d = debut + timedelta(hours=12 * i)
+            r = self.source("AeroDataBox (programme des vols)", self.lire_adb, d, d + timedelta(hours=12))
+            if r is None:
+                ok = False
+                break
+            evs += r
+            time.sleep(1.2)
+        for c in cles:                       # un seul nouvel essai en cas d'echec
+            faits[c] = 2 if ok else faits.get(c, 0) + 1
+        for e in evs:
+            fam = famille(e["type"])
+            if fam and e["cie_code"] and not e["cargo"] and not e["annule"]:
+                self.etat["obs"][e["id"]] = [e["cie_code"], fam]
+        return evs
+
+    def lire_aero(self):
+        q = urllib.parse.urlencode({"type": "General_Aviation", "max_pages": 3})
+        j = get_json(f"{AERO}/airports/LSGG/flights/scheduled_arrivals?{q}", {"x-apikey": os.environ["AEROAPI_KEY"]})
+        evs = []
+        for a in j["scheduled_arrivals"]:
+            eta = temps(a.get("estimated_on") or a.get("scheduled_on") or a.get("estimated_in"))
+            if not eta:
+                continue
+            o = a.get("origin") or {}
+            prevu = temps(a.get("scheduled_on")) or eta
+            evs.append({"id": f"{norm(a.get('ident'))}|{prevu.astimezone(TZ):%Y-%m-%d}", "src": "aero",
+                        "vol": a.get("ident"), "indicatif": a.get("ident_icao") or a.get("ident"),
+                        "immat": a.get("registration"), "icao": a.get("aircraft_type"), "type": a.get("aircraft_type"),
+                        "orig": o.get("city") or o.get("name") or o.get("code"), "eta": eta.isoformat(),
+                        "annule": bool(a.get("cancelled")), "decolle": bool(a.get("actual_off"))})
+        return evs
+
+    def plans_de_vol(self):
+        if not os.environ.get("AEROAPI_KEY") or not 5 <= self.local.hour <= 20:
+            return []
+        dernier = temps(self.etat.get("aero_dernier"))
+        if dernier and self.now - dernier < timedelta(minutes=110):
+            return []
+        if not self.compter("aero", 3, MAX_PAGES_AERO):
+            print("Garde-fou FlightAware atteint")
+            return []
+        self.etat["aero_dernier"] = self.now.isoformat()
+        return self.source("FlightAware (plans de vol)", self.lire_aero) or []
+
+    def position(self, a):
+        """Position exploitable d'un avion en vol, sinon None."""
+        alt = a.get("alt_baro")
+        if "lat" not in a or "lon" not in a or not isinstance(alt, (int, float)) or (a.get("gs") or 0) < 100:
+            return None
+        d = distance(a["lat"], a["lon"])
+        return {"alt": int(alt), "dist": round(d), "gs": round(a["gs"]), "la": a["lat"], "lo": a["lon"],
+                "eta": self.now + timedelta(minutes=d / a["gs"] * 60 + 8)}
+
+    def lire_autour(self):
+        evs = []
+        for a in get_json(f"{LIVE}/point/{LAT}/{LON}/250").get("ac") or []:
+            p = self.position(a)
+            if not p or p["dist"] < 8 or a.get("category") == "A7" or a.get("track") is None:
+                continue
+            ecart = abs((a["track"] - cap_vers_gva(p["la"], p["lo"]) + 180) % 360 - 180)
+            descend = (a.get("baro_rate") or a.get("geom_rate") or 0) < -300
+            if ecart > 20 or not descend or p["alt"] > 350 * p["dist"] + 4000:
+                continue
+            ind = (a.get("flight") or "").strip()
+            evs.append({"id": f"{a['hex'].upper()}|{p['eta'].astimezone(TZ):%Y-%m-%d}", "src": "live", "vol": ind or None,
+                        "indicatif": ind or None, "immat": a.get("r"), "hex": a["hex"], "icao": a.get("t"),
+                        "type": a.get("desc") or a.get("t"), "mil": bool(int(a.get("dbFlags") or 0) & 1),
+                        "eta": p["eta"].isoformat(), "alt": p["alt"], "dist": p["dist"], "gs": p["gs"], "decolle": True,
+                        "probable": True})
+        return evs
+
+    def suivre_en_vol(self):
+        """Cherche en direct les vols deja signales."""
+        proches = [s for s in self.etat["suivis"].values() if not s.get("fini")
+                   and temps(s["eta"]) - self.now < timedelta(hours=14)]
+        trouves = {}
+        for route, champ, cle in (("callsign", "indicatif", "flight"), ("reg", "immat", "r")):
+            v = sorted({(s.get(champ) or "").strip().upper() for s in proches} - {""})
+            if champ == "indicatif":
+                v = [norm(x) for x in v]
+            if not v:
+                continue
+            time.sleep(1.1)
+            for a in get_json(f"{LIVE}/{route}/{urllib.parse.quote(','.join(v), safe=',')}").get("ac") or []:
+                p = self.position(a)
+                if p:
+                    trouves[route, norm(a.get(cle))] = (a, p)
+        for s in proches:
+            par_ind = trouves.get(("callsign", norm(s.get("indicatif"))))
+            a, p = par_ind or trouves.get(("reg", norm(s.get("immat"))), (None, None))
+            if not p:
+                continue
+            decalage = (p["eta"] - temps(s["eta"])).total_seconds() / 60
+            if not -90 <= decalage <= (240 if par_ind else 90):
+                continue                      # c'est un autre vol du meme avion
+            s.update(alt=p["alt"], dist=p["dist"], gs=p["gs"], decolle=True, vu=self.now.isoformat())
+            s["immat"] = s.get("immat") or a.get("r")
+            s["hex"] = s.get("hex") or a.get("hex")
+            if p["alt"] > 20000 or p["dist"] < 150:
+                s["eta"] = p["eta"].isoformat()
+
+    # ---------- suivi et alertes ----------
+    def retrouver(self, ev):
+        if ev["id"] in self.etat["suivis"]:
+            return ev["id"]
+        for k, s in self.etat["suivis"].items():
+            if abs(temps(s["eta"]) - temps(ev["eta"])) < timedelta(hours=4) and any(
+                    norm(ev.get(c)) and norm(ev.get(c)) == norm(s.get(c)) for c in ("immat", "indicatif", "hex")):
+                return k
+        return None
+
+    def integrer(self, evs):
+        for ev in evs:
+            r, k = self.raisons(ev), self.retrouver(ev)
+            s = self.etat["suivis"].get(k) if k else None
+            if s is None:
+                if r and not ev.get("annule") and not ev.get("arrive") and temps(ev["eta"]) > self.now:
+                    ev.update(raisons=r, verif=self.now.isoformat())
+                    self.etat["suivis"][ev["id"]] = ev
+                continue
+            if s.get("fini"):
+                continue
+            if ev["src"] == "adb" and s["src"] == "adb" and s.get("envoi") and ev.get("type") and not r:
+                s["type"], s["normal"] = ev["type"], True
+            for c in ("immat", "hex", "type", "icao", "orig", "alt", "dist", "gs"):
+                if ev.get(c) is not None and not (c == "type" and s.get("type") and ev["src"] != s["src"]):
+                    s[c] = ev[c]
+            s["annule"] = ev.get("annule", False)
+            s["decolle"] = s.get("decolle") or ev.get("decolle", False)
+            if not (ev["src"] == "adb" and s.get("vu")):
+                s["eta"] = ev["eta"]
+            s["verif"] = self.now.isoformat()
+            if ev["src"] == s["src"] and r:
+                s["raisons"] = r
+            else:
+                genres = {g for g, _ in s["raisons"]}
+                s["raisons"] += [x for x in r if x[0] not in genres]
+
+    def alerter(self):
+        for s in self.etat["suivis"].values():
+            if s.get("fini"):
+                continue
+            eta, titre = temps(s["eta"]), None
+            depart = eta - timedelta(minutes=self.cfg["marge_minutes"])
+            e = s.get("envoi")
+            if e is None:
+                titre = "🟢 EN VOL VERS GVA" if s.get("decolle") else "📅 PRÉVU À GVA"
+                if eta <= self.now or s.get("annule"):
+                    s["fini"] = True
+                    continue
+            elif s.get("annule"):
+                titre = "❌ ANNULÉ"
+            elif s.get("normal"):
+                titre = "↩️ PLUS SPÉCIAL : l'avion prévu a changé"
+            elif eta < self.now - timedelta(minutes=30):
+                s["fini"] = True
+                continue
+            elif s.get("decolle") and not e["decolle"]:
+                titre = "🟢 EN VOL VERS GVA"
+            elif abs(eta - temps(e["eta"])) >= timedelta(minutes=30):
+                titre = "🕐 HORAIRE MODIFIÉ"
+            elif norm(s.get("immat")) and norm(s.get("immat")) != norm(e["immat"]):
+                titre = "🔎 IMMAT CONNUE"
+            elif not e["rappel"] and depart - timedelta(minutes=45) <= self.now < depart and \
+                    self.now - temps(e["quand"]) > timedelta(hours=3):
+                titre = "🚗 BIENTÔT L'HEURE DE PARTIR"
+            if not titre:
+                continue
+            if self.envoyer(titre, s, eta, depart):
+                s["envoi"] = {"eta": s["eta"], "immat": s.get("immat"), "decolle": bool(s.get("decolle")),
+                              "quand": self.now.isoformat(),
+                              "rappel": bool(e and e["rappel"]) or depart - timedelta(minutes=45) <= self.now}
+                if s.get("annule") or s.get("normal"):
+                    s["fini"] = True
+
+    def quand(self, d):
+        l = d.astimezone(TZ)
+        ecart = (l.date() - self.local.date()).days
+        return {0: "aujourd'hui", 1: "demain"}.get(ecart, f"{l:%d.%m}") + f" {l:%H:%M}"
+
+    def texte(self, titre, s, eta, depart):
+        h = lambda x: html.escape(str(x), quote=False)
+        l = [f"<b>{titre}</b>"]
+        l += [f"⭐ <b>{h(g)}</b>" + (f" : {h(d)}" if d else "") for g, d in s["raisons"]] if not s.get("normal") else []
+        l += ["", f"✈️ {h(s.get('type') or 'modèle inconnu')}",
+              f"🔖 Immat : <b>{h(s.get('immat') or 'pas encore connue')}</b>"]
+        vol = " ".join(x for x in (s.get("cie"), s.get("vol")) if x)
+        if vol:
+            l.append(f"🎫 {h(vol)}")
+        if s.get("orig"):
+            l.append(f"🛫 Depuis {h(s['orig'])}")
+        if s.get("annule") or s.get("normal"):
+            return "\n".join(l)
+        l.append(f"🕐 ETA GVA : <b>{self.quand(eta)}</b>" + (" (estimée)" if s.get("probable") else ""))
+        if depart > self.now:
+            l.append(f"🚗 Pars avant <b>{self.quand(depart)}</b>")
+        else:
+            l.append(f"⚠️ Moins de {self.cfg['marge_minutes'] // 60} h : arrivée dans {max(0, int((eta - self.now).total_seconds() // 60))} min")
+        l.append(f"📈 Altitude : {s['alt']:,} ft, à {s['dist']} NM, {s['gs']} kt".replace(",", "'", 1)
+                 if s.get("alt") is not None else "📈 Altitude : pas encore de position reçue")
+        if s.get("probable"):
+            l.append("❔ Destination devinée d'après la trajectoire")
+        l.append(f"<i>Vérifié {self.quand(temps(s.get('vu') or s['verif']))}</i>")
+        return "\n".join(l)
+
+    def photo(self, s):
+        immat, hx = s.get("immat"), s.get("hex")
+        essais = [f"https://api.planespotters.net/pub/photos/reg/{urllib.parse.quote(immat)}"] if immat else []
+        essais += [f"https://api.planespotters.net/pub/photos/hex/{hx}"] if hx else []
+        for u in essais:
+            try:
+                p = get_json(u)["photos"][0]
+                return p["thumbnail_large"]["src"], p["photographer"], p["link"]
+            except (ErreurSource, KeyError, IndexError, TypeError):
+                pass
+        for q in ([f"r={urllib.parse.quote(immat)}"] if immat else []) + ([f"m={hx}"] if hx else []):
+            try:
+                p = get_json(f"https://airport-data.com/api/ac_thumb.json?{q}&n=1")["data"][0]
+                return p["image"], p["photographer"], p["link"]
+            except (ErreurSource, KeyError, IndexError, TypeError):
+                pass
+        return None
+
+    def telegram(self, methode, **champs):
+        try:
+            code, corps = http(f"https://api.telegram.org/bot{os.environ.get('TELEGRAM_TOKEN', '')}/{methode}",
+                               data=urllib.parse.urlencode({"chat_id": os.environ.get("TELEGRAM_CHAT_ID", ""),
+                                                            "parse_mode": "HTML", **champs}).encode())
+        except ErreurSource as e:
+            code = str(e)
+        if code != 200:
+            print(f"Telegram {methode} : {code}")
+        return code == 200
+
+    def discord(self, texte, photo=None):
+        """Titre en message (visible dans la notification), details et photo dans l'encadre."""
+        t = re.sub(r'<a href="([^"]*)">(.*?)</a>', r"[\2](\1)", texte)
+        t = html.unescape(re.sub(r"</?i>", "*", re.sub(r"</?b>", "**", t)))
+        titre, _, reste = t.partition("\n")
+        corps = {"content": titre[:2000], "allowed_mentions": {"parse": []}}
+        if reste:
+            lignes = reste.strip().split("\n")
+            if titre.startswith("**") and lignes[0].startswith("⭐"):
+                corps["content"] = f"{titre}\n{lignes[0]}"[:2000]
+            corps["embeds"] = [{"description": reste.strip()[:4000], "color": 0xD52B1E}]
+            if photo:
+                corps["embeds"][0]["image"] = {"url": photo}
+        for _ in range(2):
+            try:
+                code, rep = http(os.environ["DISCORD_WEBHOOK"].strip(), {"Content-Type": "application/json"},
+                                 json.dumps(corps).encode())
+            except (ErreurSource, ValueError) as e:
+                code, rep = type(e).__name__, b""
+            if code != 429:
+                break
+            try:
+                time.sleep(min(float(json.loads(rep)["retry_after"]) + 0.5, 30))
+            except (ValueError, KeyError, TypeError):
+                time.sleep(5)
+        if code not in (200, 204):
+            print(f"Discord : {code}")
+        return code in (200, 204)
+
+    def message(self, texte):
+        if os.environ.get("DISCORD_WEBHOOK"):
+            ok = self.discord(texte)
+            self.echec_envoi |= not ok
+            return ok
+        ok = self.telegram("sendMessage", text=texte, disable_web_page_preview="true")
+        self.echec_envoi |= not ok
+        return ok
+
+    def envoyer(self, titre, s, eta, depart):
+        t, p = self.texte(titre, s, eta, depart), None
+        if not s.get("annule") and not s.get("normal"):
+            p = self.photo(s)
+        if p:
+            credit = f"\n📷 <a href=\"{html.escape(p[2], quote=True)}\">{html.escape(p[1])}</a>"
+            if os.environ.get("DISCORD_WEBHOOK"):
+                if self.discord(t + credit, p[0]):
+                    return True
+            elif self.telegram("sendPhoto", photo=p[0], caption=t + credit):
+                return True
+        return self.message(t)
+
+    def evenements(self):
+        for ev in self.cfg["evenements"]:
+            d, f = (datetime.strptime(ev[c], "%Y-%m-%d").date() for c in ("debut", "fin"))
+            reste = (d - self.local.date()).days
+            for seuil in (10, 2):
+                cle = f"{ev['nom']}-{d}-{seuil}"
+                if (2 if seuil == 10 else -1) < reste <= seuil and cle not in self.etat["evenements"] and self.local.hour >= 8:
+                    if self.message(f"📣 <b>{html.escape(ev['nom'])}</b> du {d:%d.%m} au {f:%d.%m} : "
+                                    "trafic VIP et d'État probable, y compris la veille et le lendemain."):
+                        self.etat["evenements"][cle] = 1
+
+    def nettoyer(self):
+        vieux = (self.local - timedelta(days=self.cfg["historique_jours"])).strftime("%Y-%m-%d")
+        self.etat["obs"] = {k: v for k, v in self.etat["obs"].items() if k.rsplit("|", 1)[1] >= vieux}
+        self.etat["suivis"] = {k: s for k, s in self.etat["suivis"].items()
+                               if temps(s["eta"]) > self.now - timedelta(hours=36)}
+        lim = (self.local - timedelta(days=3)).strftime("%Y-%m-%d")
+        self.etat["creneaux"] = {k: v for k, v in self.etat["creneaux"].items() if k[:10] >= lim}
+        mois = f"{self.local:%Y-%m}"
+        self.etat["compteurs"] = {k: v for k, v in self.etat["compteurs"].items() if k.endswith(mois)}
+
+    def sauver(self):
+        with open(ETAT + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(self.etat, f, ensure_ascii=False)
+        os.replace(ETAT + ".tmp", ETAT)
+
+    def tourner(self):
+        try:
+            self.source("Base des avions spéciaux", self.charger_base)
+            self.nettoyer()
+            self.integrer(self.programme())
+            self.integrer(self.plans_de_vol())
+            self.integrer(self.source("Airplanes.live (direct)", self.lire_autour) or [])
+            self.source("Airplanes.live (suivi)", self.suivre_en_vol)
+            self.alerter()
+            self.evenements()
+            actifs = sum(not s.get("fini") for s in self.etat["suivis"].values())
+            print(f"Terminé : {actifs} vol(s) suivi(s), {len(self.etat['obs'])} arrivées en mémoire")
+        finally:
+            self.sauver()
+        return not self.echec_envoi
+
+    def essai(self):
+        """Controle chaque source et envoie le resultat."""
+        l = ["<b>Test de la veille GVA</b>"]
+
+        def voir(nom, f):
+            try:
+                l.append(f"✅ {nom} : {f()}")
+            except Exception as e:
+                l.append(f"❌ {nom} : {html.escape(str(e) if isinstance(e, ErreurSource) else type(e).__name__)}")
+        voir("Base des avions", lambda: (self.charger_base(), f"{len(self.par_hex)} avions")[1])
+        voir("Direct", lambda: f"{len(get_json(f'{LIVE}/point/{LAT}/{LON}/250').get('ac') or [])} avions autour de GVA")
+        if os.environ.get("RAPIDAPI_KEY"):
+            def adb():
+                self.compter("adb", 2, 10**6)
+                d = self.local.replace(tzinfo=None) + timedelta(hours=24)
+                v = self.lire_adb(d, d + timedelta(hours=12))
+                return f"{len(v)} arrivées demain, modèle connu pour {sum(bool(e['type']) for e in v)}, immat pour {sum(bool(e['immat']) for e in v)}"
+            voir("Programme des vols", adb)
+        else:
+            l.append("❌ Programme des vols : clé RAPIDAPI_KEY absente")
+        if os.environ.get("AEROAPI_KEY"):
+            voir("Plans de vol", lambda: (self.compter("aero", 3, 10**6), f"{len(self.lire_aero())} vols privés ou d'État prévus")[1])
+        else:
+            l.append("➖ Plans de vol : FlightAware non configuré (facultatif)")
+        ok = self.message("\n".join(l))
+        eta = self.now + timedelta(hours=26)
+        s = {"raisons": [("Livrée spéciale", "SWISS Star Alliance")], "type": "Airbus A320", "immat": "HB-IJN",
+             "vol": "EXEMPLE", "cie": "SWISS", "verif": self.now.isoformat()}
+        ok = self.envoyer("🧪 EXEMPLE (vol fictif)", s, eta, eta - timedelta(minutes=self.cfg["marge_minutes"])) and ok
+        self.sauver()
+        return ok
+
+
+if __name__ == "__main__":
+    v = Veille()
+    sys.exit(0 if (v.essai() if sys.argv[1:] == ["test"] else v.tourner()) else 1)

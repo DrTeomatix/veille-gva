@@ -1,0 +1,54 @@
+name: Veille GVA
+on:
+  schedule:
+    - cron: "7,22,37,52 3-22 * * *"   # heures UTC
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "test = message d'essai + controle des sources"
+        type: choice
+        options: [test, normal]
+        default: test
+permissions:
+  contents: write
+concurrency:
+  group: veille-gva
+jobs:
+  veille:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reprendre la memoire
+        run: |
+          code=0
+          git ls-remote --exit-code --heads origin etat >/dev/null || code=$?
+          if [ "$code" = 0 ]; then
+            git fetch --depth 1 origin etat
+            git show FETCH_HEAD:etat.json > /tmp/etat.json
+            mv /tmp/etat.json etat.json
+          elif [ "$code" != 2 ]; then
+            exit "$code"
+          else
+            echo '{}' > etat.json
+          fi
+      - name: Veille
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RAPIDAPI_KEY: ${{ secrets.RAPIDAPI_KEY }}
+          AEROAPI_KEY: ${{ secrets.AEROAPI_KEY }}
+        run: python3 veille.py ${{ inputs.mode || 'normal' }}
+      - name: Garder la memoire
+        if: always() && hashFiles('etat.json') != ''
+        env:
+          GIT_AUTHOR_NAME: veille
+          GIT_AUTHOR_EMAIL: veille@users.noreply.github.com
+          GIT_COMMITTER_NAME: veille
+          GIT_COMMITTER_EMAIL: veille@users.noreply.github.com
+        run: |
+          blob=$(git hash-object -w etat.json)
+          tree=$(printf '100644 blob %s\tetat.json\n' "$blob" | git mktree)
+          commit=$(git commit-tree "$tree" -m "memoire")
+          git push --force origin "$commit:refs/heads/etat"
