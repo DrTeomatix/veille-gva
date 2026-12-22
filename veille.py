@@ -74,24 +74,32 @@ def temps(s):
 
 
 def famille(modele):
-    """Nom comparable : variantes distinguees pour les gros-porteurs, regroupees pour les moyens."""
+    """Nom comparable, variante par variante (A320 et A321, 737-800 et 737 MAX sont differents)."""
     m = (modele or "").upper()
     if not m.strip():
         return None
-    if re.search(r"A-?3(18|19|20|21)", m):
-        return "famille A320"
-    if re.search(r"A-?220|CS-?[13]00|BD-?500", m):
-        return "A220"
+    x = re.search(r"A-?3(18|19|20|21)", m)
+    if x:
+        return f"A3{x[1]}"
+    x = re.search(r"A-?220[- ]?([13]00)?|CS-?([13])00|BD-?500", m)
+    if x:
+        v = x[1] or (x[2] and x[2] + "00")
+        return "A220" + (f"-{v}" if v else "")
     x = re.search(r"A-?3([03458]0|10)(?:[- ]?(\d{3,4}))?", m)
     if x:
         return f"A3{x[1]}" + (f"-{x[2]}" if x[2] else "")
     if re.search(r"\b737", m):
-        return "famille 737"
+        x = re.search(r"MAX[- ]?(\d+)?", m)
+        if x:
+            return "737 MAX" + (f" {x[1]}" if x[1] else "")
+        x = re.search(r"737[- ]?(\d)\d{0,2}", m)
+        return f"737-{x[1]}00" if x and x[1] != "M" else "737"
     x = re.search(r"\b7([0-24-8])7(?:[- ]?(\d{1,3}))?", m)
     if x:
         return f"7{x[1]}7" + (f"-{x[2]}" if x[2] else "")
-    if re.search(r"EMBRAER.*1[79]\d|\bE-?1[79]\d|ERJ-?1[79]\d", m):
-        return "Embraer E-Jet"
+    x = re.search(r"(?:EMBRAER|ERJ|\bE)[- ]?(1[79][05])", m)
+    if x:
+        return f"E{x[1]}"
     return re.sub(r"\s+", " ", m).strip()
 
 
@@ -181,14 +189,19 @@ class Veille:
             return False, ""
         obs = [(k, o) for k, o in self.etat["obs"].items() if o[0] == cie and k != ev["id"]]
         jours = [k.rsplit("|", 1)[1] for k, _ in obs]
-        appris = len(obs) >= 8 and min(jours) <= (self.local - timedelta(days=self.cfg["apprentissage_jours"])).strftime("%Y-%m-%d")
+        appris = len(obs) >= self.cfg.get("apprentissage_min", 5) and \
+            min(jours) <= (self.local - timedelta(days=self.cfg["apprentissage_jours"])).strftime("%Y-%m-%d")
         if appris:
-            part = sum(meme(o[1], fam) for _, o in obs) / len(obs)
-            if part >= self.cfg["seuil_inhabituel"]:
-                return False, ""
+            seuil = self.cfg["seuil_inhabituel"]
             vol = [o for k, o in obs if k.split("|")[0] == ev["id"].split("|")[0]]
-            top, n = Counter(o[1] for o in (vol or [o for _, o in obs])).most_common(1)[0]
-            return True, f"{top} ({100 * n // len(vol or obs)} % du temps)"
+            if sum(meme(o[1], fam) for _, o in obs) / len(obs) < seuil:
+                base, ou = (vol or [o for _, o in obs]), ""
+            elif len(vol) >= 5 and sum(meme(o[1], fam) for o in vol) / len(vol) < seuil:
+                base, ou = vol, " sur ce vol"
+            else:
+                return False, ""
+            top, n = Counter(o[1] for o in base).most_common(1)[0]
+            return True, f"{top}{ou} ({100 * n // len(base)} % du temps)"
         connus = self.cfg["habitudes"].get(cie)
         if connus and not any(fam.startswith(c) for c in connus):
             return True, " / ".join(connus)
@@ -568,7 +581,8 @@ class Veille:
 
     def nettoyer(self):
         vieux = (self.local - timedelta(days=self.cfg["historique_jours"])).strftime("%Y-%m-%d")
-        self.etat["obs"] = {k: v for k, v in self.etat["obs"].items() if k.rsplit("|", 1)[1] >= vieux}
+        self.etat["obs"] = {k: v for k, v in self.etat["obs"].items()
+                            if k.rsplit("|", 1)[1] >= vieux and not v[1].startswith(("famille ", "Embraer E-Jet"))}
         self.etat["suivis"] = {k: s for k, s in self.etat["suivis"].items()
                                if temps(s["eta"]) > self.now - timedelta(hours=36)}
         lim = (self.local - timedelta(days=3)).strftime("%Y-%m-%d")
