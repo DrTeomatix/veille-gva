@@ -12,7 +12,14 @@ TZ, UTC = ZoneInfo("Europe/Zurich"), timezone.utc
 LAT, LON = 46.2381, 6.1090
 ADB = "https://aerodatabox.p.rapidapi.com"
 AERO = "https://aeroapi.flightaware.com/aeroapi"
-LIVE = "https://api.airplanes.live/v2"
+SOURCES_DIRECT = [   # essayees dans l'ordre ; la derniere qui a marche passe en premier
+    ("airplanes.live", "https://api.airplanes.live/v2",
+     {"point": "/point/{la}/{lo}/{r}", "callsign": "/callsign/{v}", "reg": "/reg/{v}"}),
+    ("adsb.lol", "https://api.adsb.lol/v2",
+     {"point": "/point/{la}/{lo}/{r}", "callsign": "/callsign/{v}", "reg": "/reg/{v}"}),
+    ("adsb.fi", "https://opendata.adsb.fi/api/v2",
+     {"point": "/lat/{la}/lon/{lo}/dist/{r}", "callsign": "/callsign/{v}", "reg": "/registration/{v}"}),
+]
 BASE_AVIONS = "https://raw.githubusercontent.com/sdr-enthusiasts/plane-alert-db/main/plane-alert-db.csv"
 CRENEAUX = [(6, 1), (12, 1), (18, 4)]   # heure locale, nombre de tranches de 12 h
 MAX_UNITES_ADB = 380                    # offre gratuite : 400 unites/mois, 2 par appel
@@ -302,9 +309,25 @@ class Veille:
         return {"alt": int(alt), "dist": round(d), "gs": round(a["gs"]), "la": a["lat"], "lo": a["lon"],
                 "eta": self.now + timedelta(minutes=d / a["gs"] * 60 + 8)}
 
+    def direct(self, quoi, **champs):
+        """Interroge la premiere source de positions qui repond."""
+        ordre = sorted(SOURCES_DIRECT, key=lambda x: x[0] != self.etat.get("direct_ok"))
+        erreurs = []
+        for i, (nom, base, chemins) in enumerate(ordre):
+            if i:
+                time.sleep(1.1)
+            try:
+                j = get_json(base + chemins[quoi].format(**champs))
+            except ErreurSource as e:
+                erreurs.append(f"{nom} {e}")
+                continue
+            self.etat["direct_ok"] = nom
+            return j.get("ac") or j.get("aircraft") or []
+        raise ErreurSource(", ".join(erreurs))
+
     def lire_autour(self):
         evs = []
-        for a in get_json(f"{LIVE}/point/{LAT}/{LON}/250").get("ac") or []:
+        for a in self.direct("point", la=LAT, lo=LON, r=250):
             p = self.position(a)
             if not p or p["dist"] < 8 or a.get("category") == "A7" or a.get("track") is None:
                 continue
@@ -326,16 +349,14 @@ class Veille:
                    and temps(s["eta"]) - self.now < timedelta(hours=14)]
         trouves = {}
         for route, champ, cle in (("callsign", "indicatif", "flight"), ("reg", "immat", "r")):
-            v = sorted({(s.get(champ) or "").strip().upper() for s in proches} - {""})
-            if champ == "indicatif":
-                v = [norm(x) for x in v]
-            if not v:
-                continue
-            time.sleep(1.1)
-            for a in get_json(f"{LIVE}/{route}/{urllib.parse.quote(','.join(v), safe=',')}").get("ac") or []:
-                p = self.position(a)
-                if p:
-                    trouves[route, norm(a.get(cle))] = (a, p)
+            v = sorted({norm(s.get(champ)) if champ == "indicatif" else (s.get(champ) or "").strip().upper()
+                        for s in proches} - {""})[:12]
+            for x in v:
+                time.sleep(1.1)
+                for a in self.direct(route, v=urllib.parse.quote(x)):
+                    p = self.position(a)
+                    if p:
+                        trouves[route, norm(a.get(cle))] = (a, p)
         for s in proches:
             par_ind = trouves.get(("callsign", norm(s.get("indicatif"))))
             a, p = par_ind or trouves.get(("reg", norm(s.get("immat"))), (None, None))
@@ -566,8 +587,8 @@ class Veille:
             self.nettoyer()
             self.integrer(self.programme())
             self.integrer(self.plans_de_vol())
-            self.integrer(self.source("Airplanes.live (direct)", self.lire_autour) or [])
-            self.source("Airplanes.live (suivi)", self.suivre_en_vol)
+            self.integrer(self.source("Positions en direct", self.lire_autour) or [])
+            self.source("Positions en direct (suivi)", self.suivre_en_vol)
             self.alerter()
             self.evenements()
             actifs = sum(not s.get("fini") for s in self.etat["suivis"].values())
@@ -586,7 +607,7 @@ class Veille:
             except Exception as e:
                 l.append(f"❌ {nom} : {html.escape(str(e) if isinstance(e, ErreurSource) else type(e).__name__)}")
         voir("Base des avions", lambda: (self.charger_base(), f"{len(self.par_hex)} avions")[1])
-        voir("Direct", lambda: f"{len(get_json(f'{LIVE}/point/{LAT}/{LON}/250').get('ac') or [])} avions autour de GVA")
+        voir("Direct", lambda: f"{len(self.direct('point', la=LAT, lo=LON, r=250))} avions autour de GVA, via {self.etat['direct_ok']}")
         if os.environ.get("RAPIDAPI_KEY"):
             def adb():
                 self.compter("adb", 2, 10**6)
