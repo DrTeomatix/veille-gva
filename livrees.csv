@@ -1,34 +1,128 @@
 immat,livree
+CS-TJR,TAP rétro années 60 (A321neo)
+CS-TUT,TAP rétro (A330neo)
+CS-TUK,TAP Star Alliance
+HB-IFA,SWISS Wanderlust (A350)
 HB-IJN,SWISS Star Alliance
-HB-JCA,SWISS livrée spéciale A220
+HB-IJM,SWISS Star Alliance
+HB-JCA,SWISS livrée spéciale (A220)
+HB-JHJ,SWISS Red Nose (A330)
+HB-JPE,SWISS Red Nose (A321neo)
+HB-AZM,Helvetic / SWISS autocollant spécial (E195-E2)
+D-AING,Lufthansa 100 ans (A320neo)
+D-AIND,Lufthansa 100 ans (A320neo)
+D-AIEM,Lufthansa « A Century Since Takeoff » (A321neo)
+D-AISZ,Lufthansa rétro (A321)
+D-AIDV,Lufthansa rétro (A321)
+D-AIRX,Lufthansa rétro (A321)
+D-AIEP,Lufthansa Star Alliance (A321neo)
+D-AIXL,Lufthansa 100 ans (A350)
+D-AIFA,Lufthansa 100 ans (A350-1000)
+D-ABPU,Lufthansa 100 ans (787)
+D-AIMH,Lufthansa 100 ans (A380)
+D-ABYN,Lufthansa 100 ans (747-8)
+D-ABYT,Lufthansa rétro (747-8)
 D-AIGV,Lufthansa Star Alliance
 D-AIGW,Lufthansa Star Alliance
+OE-LBJ,Austrian Expo 2027 Belgrade
+OE-LBY,Austrian Star Alliance
+OE-LBO,Austrian rétro années 80
+OE-LBP,Austrian rétro années 50
+OE-LNK,Austrian rétro Lauda
+OE-LWH,Austrian Star Alliance
+OO-SNJ,Brussels Airlines Tintin « On a marché sur la Lune »
+OO-SND,Brussels Airlines Aerosmurf (Schtroumpfs)
+OO-SNE,Brussels Airlines Bruegel
+OO-SNB,Brussels Airlines Red Devils
+OO-SNO,Brussels Airlines Red Devils & Red Flames
+EI-DSY,ITA Airways JO d'hiver 2026
+EI-EIB,ITA Airways Star Alliance
+9A-CAS,Croatia Airlines Star Alliance (A220)
+SP-LIE,LOT rétro
+SP-LIM,LOT rétro 90 ans
+TC-JOD,Turkish « Nexus of the World » (A330)
+TC-LHH,Turkish 500e avion (A350)
+TC-JLC,Turkish rétro
+TC-JNC,Turkish rétro (A330)
+TC-SMF,SunExpress Crystal Palace
+SU-GBR,EgyptAir Star Alliance
+B-6091,Air China Star Alliance
 C-GHLM,Air Canada Star Alliance
-CS-TUK,TAP Star Alliance
+C-FZUH,Air Canada rétro
+C-GNBN,Air Canada rétro Trans-Canada (A220)
+N475UA,United rétro
+N75435,United rétro Continental
+N75436,United rétro Continental
 N653UA,United Star Alliance
 N76021,United Star Alliance
 N76055,United Star Alliance
 N77022,United Star Alliance
 N78017,United Star Alliance
 N794UA,United Star Alliance
-SU-GBR,EgyptAir Star Alliance
-OH-LVD,Finnair oneworld
+G-EUPJ,British Airways rétro BEA (A319)
+G-XWBA,British Airways oneworld (A350-1000)
+EC-MCS,Iberia « Descubre Puerto Rico »
+EC-MYX,Iberia Coupe du monde 2026 (A350)
+EC-JZM,Iberia « Cantabria infinita »
+EC-KHM,Iberia oneworld
+EC-NFZ,Iberia oneworld
 EC-IZR,Iberia oneworld
+EC-KDG,Vueling « Emily in Paris »
+EC-MVD,Vueling Athletic Club
+EC-MBS,Vueling « Dream Play Fly »
+EC-OPY,Air Europa « El Salvador »
+EC-LNH,Air Europa SkyTeam
+EI-DVM,Aer Lingus rétro
+OH-LVE,Finnair rétro
+OH-LVD,Finnair oneworld
+OH-LKN,Finnair oneworld
 A7-BAA,Qatar Airways oneworld
 A7-BAB,Qatar Airways oneworld
 A7-BAF,Qatar Airways oneworld
 A7-BAG,Qatar Airways oneworld
 A7-AHL,Qatar Airways oneworld
 A7-AHO,Qatar Airways oneworld
+A7-BAC,Qatar Airways 25 ans
 JY-AYP,Royal Jordanian oneworld
+JY-AYV,Royal Jordanian rétro Alia
 F-GFKY,Air France SkyTeam
 F-GTAE,Air France SkyTeam
 F-GZNE,Air France SkyTeam
 F-GZNN,Air France SkyTeam
+F-GFKJ,Air France rétro
+PH-BXA,KLM rétro
 PH-BXO,KLM SkyTeam
 PH-EZX,KLM Cityhopper SkyTeam
+PH-BKA,KLM 100 ans
+LN-RKR,SAS 80 ans (A330)
+OY-KBO,SAS rétro
+SE-RPL,Norwegian UNICEF
 YR-BGF,Tarom SkyTeam
+YR-BGG,Tarom rétro
 T7-MRD,Middle East Airlines SkyTeam
+OD-MRT,Middle East Airlines rétro
+OD-RMI,Middle East Airlines rétro
 HZ-AQL,Saudia SkyTeam
 HZ-ASF,Saudia SkyTeam
-EC-LNH,Air Europa SkyTeam
+HZ-AK28,Saudia rétro (777)
+HZ-ASAD,Saudia rétro (A321neo)
+HZ-AK36,Saudia 80 ans (777)
+HZ-AR29,Saudia Esports World Cup (787)
+HZ-ARF,Saudia « Welcome to Arabia » (787)
+HZ-ASBA,Saudia premier A321XLR
+A6-EVH,Emirates Coupe du monde de rugby 2027 (A380)
+A6-BMI,Etihad McLaren (787)
+A9C-FG,Gulf Air rétro 70 ans (787)
+4X-EDF,El Al rétro (787)
+9H-AEI,Air Malta rétro
+TS-IOP,Tunisair rétro
+7T-VLA,Air Algérie livrée spéciale (A330neo)
+D-ABUM,Condor rétro
+D-AICA,Condor rétro
+D-AICH,Condor rétro
+OK-XGB,CSA rétro
+OK-XGC,CSA rétro
+OE-ICF,easyJet Bordeaux
+OE-IVI,easyJet Faro
+OE-IVA,easyJet Autriche
+OE-ISH,easyJet 400e Airbus

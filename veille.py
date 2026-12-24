@@ -31,6 +31,11 @@ CIV_OK = {"Historic", "Distinctive", "Da Comrade", "Ukraine", "Big Hello", "Aero
 GOV_NON = {"Police Forces", "Papers Please", "Aerial Firefighter", "Flying Doctors", "Oxcart",
            "Dogs with Jobs", "Ptolemy would be proud", "Vanity Plate", "Bizjets", "UAV"}
 TAGS_NON = {"Billionaire", "Bad Human", "Too Much Money"}
+# Avions de ligne : un vol prive (indicatif = immatriculation) signale une version VIP (ACJ, BBJ...).
+AVIONS_DE_LIGNE = {"A318", "A319", "A320", "A321", "A19N", "A20N", "A21N", "BCS1", "BCS3", "B737", "B738", "B739",
+                   "B37M", "B38M", "B39M", "B752", "B762", "B763", "B764", "B772", "B77L", "B77W", "B788", "B789",
+                   "B78X", "A332", "A333", "A338", "A339", "A342", "A343", "A346", "A359", "A35K", "B744", "B748",
+                   "E190", "E195", "E290", "E295", "A388"}
 
 
 class ErreurSource(Exception):
@@ -126,7 +131,7 @@ class Veille:
         self.livrees = {norm(r["immat"]): r["livree"] for r in
                         csv.DictReader(open(os.path.join(ICI, "livrees.csv"), encoding="utf-8")) if r["immat"]}
         self.etat = json.load(open(ETAT, encoding="utf-8")) if os.path.exists(ETAT) else {}
-        for k in ("suivis", "obs", "pannes", "compteurs", "creneaux", "evenements"):
+        for k in ("suivis", "obs", "pannes", "compteurs", "creneaux", "evenements", "a_venir"):
             self.etat.setdefault(k, {})
         self.par_hex, self.par_immat = {}, {}
         self.echec_envoi = False
@@ -225,6 +230,9 @@ class Veille:
         if icao in self.cfg["types_rares_icao"] or any(
                 re.search(r"(?<![A-Za-z0-9])(?:" + p + ")", ev.get("type") or "", re.I) for p in self.cfg["types_rares"]):
             out.append(("Modèle rare", ev.get("type") or icao))
+        ind_n, reg_n = norm(ev.get("indicatif")), norm(ev.get("immat"))
+        if not out and icao in AVIONS_DE_LIGNE and reg_n and ind_n == reg_n:
+            out.append(("Avion de ligne privé / VIP", ev.get("type") or icao))
         etrange, normal = self.habitude(ev)
         if etrange:
             out.append(("Modèle inhabituel", f"d'habitude {normal}"))
@@ -278,10 +286,50 @@ class Veille:
             time.sleep(1.2)
         for c in cles:                       # un seul nouvel essai en cas d'echec
             faits[c] = 2 if ok else faits.get(c, 0) + 1
+        av = self.etat["a_venir"]
         for e in evs:
+            if e["cargo"] or e["annule"] or not e.get("indicatif"):
+                continue
+            a = av.setdefault(e["id"], {})
+            a.update({k: e.get(k) for k in ("indicatif", "vol", "cie", "cie_code", "orig", "eta", "type")})
             fam = famille(e["type"])
-            if fam and e["cie_code"] and not e["cargo"] and not e["annule"]:
+            if fam and e["cie_code"] and not a.get("vu"):
                 self.etat["obs"][e["id"]] = [e["cie_code"], fam]
+        return evs
+
+    def decollages(self):
+        """Pour chaque vol prevu dans les 4 h : immat et vrai modele des le decollage."""
+        cand = []
+        for k, a in self.etat["a_venir"].items():
+            if a.get("vu") or k in self.etat["suivis"]:
+                continue
+            eta, essai = temps(a["eta"]), temps(a.get("essai"))
+            if self.now - timedelta(minutes=20) <= eta <= self.now + timedelta(hours=4) and \
+                    not (essai and self.now - essai < timedelta(minutes=25)):
+                cand.append((eta, k, a))
+        evs = []
+        for eta, k, a in sorted(cand)[:30]:
+            a["essai"] = self.now.isoformat()
+            time.sleep(1.1)
+            trouve = None
+            for x in self.direct("callsign", v=urllib.parse.quote(norm(a["indicatif"]))):
+                p = self.position(x)
+                if p and norm(x.get("flight")) == norm(a["indicatif"]):
+                    trouve = (x, p)
+                    break
+            if not trouve or not -90 <= (trouve[1]["eta"] - eta).total_seconds() / 60 <= 240:
+                continue
+            x, p = trouve
+            reel = x.get("desc") or x.get("t")
+            a.update(vu=True, immat=x.get("r"), type_reel=reel)
+            fam = famille(reel)
+            if fam and a.get("cie_code"):
+                self.etat["obs"][k] = [a["cie_code"], fam]
+            evs.append({"id": k, "src": "live", "vol": a.get("vol"), "indicatif": a["indicatif"], "immat": x.get("r"),
+                        "hex": x.get("hex"), "icao": x.get("t"), "type": reel or a.get("type"), "cie": a.get("cie"),
+                        "cie_code": a.get("cie_code"), "orig": a.get("orig"), "decolle": True,
+                        "eta": (p["eta"] if p["alt"] > 20000 or p["dist"] < 150 else eta).isoformat(),
+                        "alt": p["alt"], "dist": p["dist"], "gs": p["gs"]})
         return evs
 
     def lire_aero(self):
@@ -585,6 +633,8 @@ class Veille:
                             if k.rsplit("|", 1)[1] >= vieux and not v[1].startswith(("famille ", "Embraer E-Jet"))}
         self.etat["suivis"] = {k: s for k, s in self.etat["suivis"].items()
                                if temps(s["eta"]) > self.now - timedelta(hours=36)}
+        self.etat["a_venir"] = {k: a for k, a in self.etat["a_venir"].items()
+                                if temps(a["eta"]) > self.now - timedelta(hours=12)}
         lim = (self.local - timedelta(days=3)).strftime("%Y-%m-%d")
         self.etat["creneaux"] = {k: v for k, v in self.etat["creneaux"].items() if k[:10] >= lim}
         mois = f"{self.local:%Y-%m}"
@@ -603,6 +653,7 @@ class Veille:
             self.integrer(self.plans_de_vol())
             self.integrer(self.source("Positions en direct", self.lire_autour) or [])
             self.source("Positions en direct (suivi)", self.suivre_en_vol)
+            self.integrer(self.source("Positions en direct (décollages)", self.decollages) or [])
             self.alerter()
             self.evenements()
             actifs = sum(not s.get("fini") for s in self.etat["suivis"].values())
