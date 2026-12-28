@@ -12,11 +12,11 @@ on:
 permissions:
   contents: write
 concurrency:
-  group: veille-gva
+  group: veille-gva-${{ inputs.mode || 'normal' }}
 jobs:
   veille:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Reprendre la memoire
@@ -39,9 +39,9 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           RAPIDAPI_KEY: ${{ secrets.RAPIDAPI_KEY }}
           AEROAPI_KEY: ${{ secrets.AEROAPI_KEY }}
-        run: python3 veille.py ${{ inputs.mode || 'normal' }}
+        run: python3 veille.py ${{ (inputs.mode == 'test' && 'test') || 'boucle' }}
       - name: Garder la memoire
-        if: always() && hashFiles('etat.json') != ''
+        if: always() && inputs.mode != 'test' && hashFiles('etat.json') != ''
         env:
           GIT_AUTHOR_NAME: veille
           GIT_AUTHOR_EMAIL: veille@users.noreply.github.com
