@@ -386,15 +386,26 @@ class Veille:
             return j.get("ac") or j.get("aircraft") or []
         raise ErreurSource(", ".join(erreurs))
 
+    @staticmethod
+    def vers_gva(a, p):
+        """Avion qui semble arriver a GVA, virages d'approche compris."""
+        if p["dist"] < 3 or a.get("category") == "A7" or a.get("track") is None:
+            return False
+        vz = a.get("baro_rate") or a.get("geom_rate") or 0
+        if vz > 300 or p["alt"] > 400 * p["dist"] + 6000:   # monte, ou trop haut pour se poser ici
+            return False
+        ecart = abs((a["track"] - cap_vers_gva(p["la"], p["lo"]) + 180) % 360 - 180)
+        if p["dist"] <= 30:                                   # approche finale et vent arriere
+            return p["alt"] < 13000 and ecart <= 120
+        if p["dist"] <= 70:                                   # arrivees (STAR) avec virages
+            return ecart <= 60 and (vz < -300 or p["alt"] < 16000)
+        return ecart <= 25 and vz < -300 and p["dist"] <= 160  # debut de descente
+
     def lire_autour(self):
         evs = []
         for a in self.direct("point", la=LAT, lo=LON, r=250):
             p = self.position(a)
-            if not p or p["dist"] < 8 or a.get("category") == "A7" or a.get("track") is None:
-                continue
-            ecart = abs((a["track"] - cap_vers_gva(p["la"], p["lo"]) + 180) % 360 - 180)
-            descend = (a.get("baro_rate") or a.get("geom_rate") or 0) < -300
-            if ecart > 20 or not descend or p["alt"] > 350 * p["dist"] + 4000:
+            if not p or not self.vers_gva(a, p):
                 continue
             ind = (a.get("flight") or "").strip()
             evs.append({"id": f"{a['hex'].upper()}|{p['eta'].astimezone(TZ):%Y-%m-%d}", "src": "live", "vol": ind or None,
@@ -490,7 +501,7 @@ class Veille:
                 continue
             elif s.get("decolle") and not e["decolle"]:
                 titre = "🟢 EN VOL VERS GVA"
-            elif abs(eta - temps(e["eta"])) >= timedelta(minutes=30):
+            elif not s.get("probable") and abs(eta - temps(e["eta"])) >= timedelta(minutes=30):
                 titre = "🕐 HORAIRE MODIFIÉ"
             elif norm(s.get("immat")) and norm(s.get("immat")) != norm(e["immat"]):
                 titre = "🔎 IMMAT CONNUE"
@@ -662,6 +673,30 @@ class Veille:
             self.sauver()
         return not self.echec_envoi
 
+    def rapide(self, avec_decollages):
+        """Passage court entre deux tours complets : positions en direct seulement."""
+        self.now = datetime.now(UTC)
+        try:
+            self.integrer(self.source("Positions en direct", self.lire_autour) or [])
+            self.source("Positions en direct (suivi)", self.suivre_en_vol)
+            if avec_decollages:
+                self.integrer(self.source("Positions en direct (décollages)", self.decollages) or [])
+            self.alerter()
+        finally:
+            self.sauver()
+
+    def boucle(self, minutes):
+        """Tour complet, puis surveillance du ciel toutes les minutes pendant la duree donnee."""
+        fin = time.monotonic() + minutes * 60
+        ok = self.tourner()
+        n = 0
+        while time.monotonic() + 70 < fin:
+            time.sleep(60)
+            n += 1
+            self.rapide(n % 5 == 0)
+            ok = ok and not self.echec_envoi
+        return ok
+
     def essai(self):
         """Controle chaque source et envoie le resultat."""
         l = ["<b>Test de la veille GVA</b>"]
@@ -697,4 +732,11 @@ class Veille:
 
 if __name__ == "__main__":
     v = Veille()
-    sys.exit(0 if (v.essai() if sys.argv[1:] == ["test"] else v.tourner()) else 1)
+    mode = sys.argv[1] if len(sys.argv) > 1 else "normal"
+    if mode == "test":
+        ok = v.essai()
+    elif mode == "boucle":
+        ok = v.boucle(int(sys.argv[2]) if len(sys.argv) > 2 else 27)
+    else:
+        ok = v.tourner()
+    sys.exit(0 if ok else 1)
