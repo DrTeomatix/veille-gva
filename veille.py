@@ -241,12 +241,13 @@ class Veille:
 
     # ---------- sources ----------
     def lire_adb(self, debut, fin):
-        q = urllib.parse.urlencode({"direction": "Arrival", "withLeg": "false", "withCancelled": "true",
+        q = urllib.parse.urlencode({"direction": "Both", "withLeg": "false", "withCancelled": "true",
                                     "withCodeshared": "false", "withCargo": "true", "withPrivate": "true"})
         j = get_json(f"{ADB}/flights/airports/iata/GVA/{debut:%Y-%m-%dT%H:%M}/{fin:%Y-%m-%dT%H:%M}?{q}",
                      {"X-RapidAPI-Key": os.environ["RAPIDAPI_KEY"], "X-RapidAPI-Host": "aerodatabox.p.rapidapi.com"})
         evs = []
-        for a in j.get("arrivals") or []:
+        for sens, a in [("arrivee", x) for x in j.get("arrivals") or []] + \
+                [("depart", x) for x in j.get("departures") or []]:
             mv, av, cie = a.get("movement") or {}, a.get("aircraft") or {}, a.get("airline") or {}
             prevu = temps((mv.get("scheduledTime") or {}).get("utc"))
             eta = temps((mv.get("revisedTime") or {}).get("utc")) or prevu
@@ -254,12 +255,16 @@ class Veille:
                 continue
             vol, num = a.get("number") or a.get("callSign") or "?", re.search(r"(\d+)\s*$", a.get("number") or "")
             ind = a.get("callSign") or (cie["icao"] + num[1] if cie.get("icao") and num else None)
-            evs.append({"id": f"{norm(vol)}|{(prevu or eta).astimezone(TZ):%Y-%m-%d}", "src": "adb", "vol": vol,
+            pre = "D-" if sens == "depart" else ""
+            evs.append({"id": f"{pre}{norm(vol)}|{(prevu or eta).astimezone(TZ):%Y-%m-%d}", "src": "adb", "vol": vol,
+                        "sens": sens, "dest": (mv.get("airport") or {}).get("name") if sens == "depart" else None,
                         "indicatif": ind, "immat": av.get("reg"), "hex": av.get("modeS"), "type": av.get("model"),
                         "cie": cie.get("name"), "cie_code": cie.get("iata") or cie.get("icao"),
-                        "orig": (mv.get("airport") or {}).get("name"), "eta": eta.isoformat(),
+                        "orig": (mv.get("airport") or {}).get("name") if sens == "arrivee" else None,
+                        "eta": eta.isoformat(),
                         "cargo": bool(a.get("isCargo")),
-                        "annule": str(a.get("status")) == "Canceled", "arrive": str(a.get("status")) == "Arrived"})
+                        "annule": str(a.get("status")) == "Canceled",
+                        "arrive": str(a.get("status")) in ("Arrived", "Departed")})
         return evs
 
     def programme(self):
@@ -289,7 +294,7 @@ class Veille:
             faits[c] = 2 if ok else faits.get(c, 0) + 1
         av = self.etat["a_venir"]
         for e in evs:
-            if e["cargo"] or e["annule"] or not e.get("indicatif"):
+            if e["sens"] == "depart" or e["cargo"] or e["annule"] or not e.get("indicatif"):
                 continue
             a = av.setdefault(e["id"], {})
             a.update({k: e.get(k) for k in ("indicatif", "vol", "cie", "cie_code", "orig", "eta", "type")})
@@ -417,9 +422,23 @@ class Veille:
             return ecart <= 60 and (vz < -300 or p["alt"] < 16000)
         return ecart <= 25 and vz < -300 and p["dist"] <= 160  # debut de descente
 
+    @staticmethod
+    def au_sol_gva(a):
+        """'au sol' ou 'roulage' si l'avion est sur l'aeroport de GVA, sinon None."""
+        if "lat" not in a or "lon" not in a or distance(a["lat"], a["lon"]) > 2.5:
+            return None
+        alt, gs = a.get("alt_baro"), a.get("gs") or 0
+        if not (alt == "ground" or (isinstance(alt, (int, float)) and alt < 2000)) or gs > 50:
+            return None
+        return "roulage" if gs >= 4 else "au sol"
+
     def lire_autour(self):
-        evs = []
+        evs, self.sol = [], []
         for a in self.direct("point", tous=True, la=LAT, lo=LON, r=250):
+            statut = self.au_sol_gva(a)
+            if statut:
+                self.sol.append((a, statut))
+                continue
             p = self.position(a)
             if not p or not self.vers_gva(a, p):
                 continue
@@ -433,7 +452,7 @@ class Veille:
 
     def suivre_en_vol(self):
         """Cherche en direct les vols deja signales."""
-        proches = [s for s in self.etat["suivis"].values() if not s.get("fini")
+        proches = [s for s in self.etat["suivis"].values() if not s.get("fini") and s.get("sens") != "depart"
                    and temps(s["eta"]) - self.now < timedelta(hours=14)]
         trouves = {}
         for route, champ, cle in (("callsign", "indicatif", "flight"), ("reg", "immat", "r")):
@@ -464,7 +483,7 @@ class Veille:
         if ev["id"] in self.etat["suivis"]:
             return ev["id"]
         for k, s in self.etat["suivis"].items():
-            if abs(temps(s["eta"]) - temps(ev["eta"])) < timedelta(hours=4) and any(
+            if s.get("sens") == ev.get("sens") and abs(temps(s["eta"]) - temps(ev["eta"])) < timedelta(hours=4) and any(
                     norm(ev.get(c)) and norm(ev.get(c)) == norm(s.get(c)) for c in ("immat", "indicatif", "hex")):
                 return k
         return None
@@ -504,7 +523,8 @@ class Veille:
             depart = eta - timedelta(minutes=self.cfg["marge_minutes"])
             e = s.get("envoi")
             if e is None:
-                titre = "🟢 EN VOL VERS GVA" if s.get("decolle") else "📅 PRÉVU À GVA"
+                titre = "🛫 DÉPART PRÉVU DE GVA" if s.get("sens") == "depart" else \
+                    "🟢 EN VOL VERS GVA" if s.get("decolle") else "📅 PRÉVU À GVA"
                 if eta <= self.now or s.get("annule"):
                     s["fini"] = True
                     continue
@@ -515,7 +535,7 @@ class Veille:
             elif eta < self.now - timedelta(minutes=30):
                 s["fini"] = True
                 continue
-            elif s.get("decolle") and not e["decolle"]:
+            elif s.get("sens") != "depart" and s.get("decolle") and not e["decolle"]:
                 titre = "🟢 EN VOL VERS GVA"
             elif not s.get("probable") and abs(eta - temps(e["eta"])) >= timedelta(minutes=30):
                 titre = "🕐 HORAIRE MODIFIÉ"
@@ -549,13 +569,21 @@ class Veille:
             l.append(f"🎫 {h(vol)}")
         if s.get("orig"):
             l.append(f"🛫 Depuis {h(s['orig'])}")
+        if s.get("dest"):
+            l.append(f"🛬 Vers {h(s['dest'])}")
         if s.get("annule") or s.get("normal"):
             return "\n".join(l)
-        l.append(f"🕐 ETA GVA : <b>{self.quand(eta)}</b>" + (" (estimée)" if s.get("probable") else ""))
+        dep = s.get("sens") == "depart"
+        l.append((f"🕐 Départ de GVA : <b>{self.quand(eta)}</b>" if dep else f"🕐 ETA GVA : <b>{self.quand(eta)}</b>")
+                 + (" (estimée)" if s.get("probable") else ""))
         if depart > self.now:
             l.append(f"🚗 Pars avant <b>{self.quand(depart)}</b>")
         else:
-            l.append(f"⚠️ Moins de {self.cfg['marge_minutes'] // 60} h : arrivée dans {max(0, int((eta - self.now).total_seconds() // 60))} min")
+            l.append(f"⚠️ Moins de {self.cfg['marge_minutes'] // 60} h : {'départ' if dep else 'arrivée'} "
+                     f"dans {max(0, int((eta - self.now).total_seconds() // 60))} min")
+        if dep:
+            l.append(f"<i>Vérifié {self.quand(temps(s['verif']))}</i>")
+            return "\n".join(l)
         l.append(f"📈 Altitude : {s['alt']:,} ft, à {s['dist']} NM, {s['gs']} kt".replace(",", "'", 1)
                  if s.get("alt") is not None else "📈 Altitude : pas encore de position reçue")
         if s.get("probable"):
@@ -631,9 +659,10 @@ class Veille:
         return ok
 
     def envoyer(self, titre, s, eta, depart):
-        t, p = self.texte(titre, s, eta, depart), None
-        if not s.get("annule") and not s.get("normal"):
-            p = self.photo(s)
+        return self.envoyer_texte(self.texte(titre, s, eta, depart), s, not s.get("annule") and not s.get("normal"))
+
+    def envoyer_texte(self, t, s, avec_photo=True):
+        p = self.photo(s) if avec_photo else None
         if p:
             credit = f"\n📷 <a href=\"{html.escape(p[2], quote=True)}\">{html.escape(p[1])}</a>"
             if os.environ.get("DISCORD_WEBHOOK"):
@@ -642,6 +671,49 @@ class Veille:
             elif self.telegram("sendPhoto", photo=p[0], caption=t + credit):
                 return True
         return self.message(t)
+
+    def traiter_sol(self):
+        """Avions speciaux au sol ou au roulage a GVA (transpondeur allume)."""
+        sol = self.etat.setdefault("sol", {})
+        for a, statut in getattr(self, "sol", []):
+            ind = (a.get("flight") or "").strip()
+            ev = {"id": f"S-{a['hex'].upper()}", "src": "sol", "vol": ind or None, "indicatif": ind or None,
+                  "immat": a.get("r"), "hex": a["hex"], "icao": a.get("t"), "type": a.get("desc") or a.get("t"),
+                  "eta": self.now.isoformat()}
+            r = self.raisons(ev)
+            if not r:
+                continue
+            cle = f"{a['hex'].upper()}|{self.local:%Y-%m-%d}"
+            e = sol.setdefault(cle, {})
+            meme = lambda x: any(norm(ev.get(c)) and norm(ev.get(c)) == norm(x.get(c)) for c in ("immat", "hex"))
+            vient_d_arriver = any(x.get("sens") != "depart" and meme(x) and
+                                  self.now - timedelta(minutes=45) <= temps(x["eta"]) <= self.now + timedelta(minutes=20)
+                                  for x in self.etat["suivis"].values())
+            depart = next((x for x in self.etat["suivis"].values() if x.get("sens") == "depart" and meme(x) and
+                           abs(temps(x["eta"]) - self.now) < timedelta(hours=3)), None)
+            titre = None
+            if statut == "au sol" and not e.get("sol"):
+                e["sol"] = True
+                titre = None if vient_d_arriver else "🅿️ AU SOL À GVA"
+            elif statut == "roulage" and not vient_d_arriver and \
+                    (not e.get("roulage") or self.now - temps(e["roulage"]) > timedelta(hours=3)):
+                e["roulage"] = self.now.isoformat()
+                titre = "🚕 AU ROULAGE À GVA"
+            if statut == "roulage" and vient_d_arriver:
+                e["sol"] = True
+            if not titre:
+                continue
+            h = lambda x: html.escape(str(x), quote=False)
+            l = [f"<b>{titre}</b>"] + [f"⭐ <b>{h(g)}</b>" + (f" : {h(d)}" if d else "") for g, d in r]
+            l += ["", f"✈️ {h(ev['type'] or 'modèle inconnu')}", f"🔖 Immat : <b>{h(ev['immat'] or 'inconnue')}</b>"]
+            if ind:
+                l.append(f"🎫 {h(ind)}")
+            if depart:
+                l.append(f"🛬 Vers {h(depart.get('dest') or '?')}, départ prévu {self.quand(temps(depart['eta']))}")
+            l.append("📍 En mouvement sur l'aéroport : décollage probable bientôt" if statut == "roulage"
+                     else "📍 Stationné, transpondeur allumé")
+            l.append(f"<i>Vérifié {self.quand(self.now)}</i>")
+            self.envoyer_texte("\n".join(l), ev)
 
     def evenements(self):
         for ev in self.cfg["evenements"]:
@@ -660,6 +732,8 @@ class Veille:
                             if k.rsplit("|", 1)[1] >= vieux and not v[1].startswith(("famille ", "Embraer E-Jet"))}
         self.etat["suivis"] = {k: s for k, s in self.etat["suivis"].items()
                                if temps(s["eta"]) > self.now - timedelta(hours=36)}
+        jour = f"{self.local:%Y-%m-%d}"
+        self.etat["sol"] = {k: v for k, v in self.etat.get("sol", {}).items() if k.endswith(jour)}
         self.etat["a_venir"] = {k: a for k, a in self.etat["a_venir"].items()
                                 if temps(a["eta"]) > self.now - timedelta(hours=12)}
         lim = (self.local - timedelta(days=3)).strftime("%Y-%m-%d")
@@ -682,6 +756,7 @@ class Veille:
             self.source("Positions en direct (suivi)", self.suivre_en_vol)
             self.integrer(self.source("Positions en direct (décollages)", self.decollages) or [])
             self.alerter()
+            self.traiter_sol()
             self.evenements()
             actifs = sum(not s.get("fini") for s in self.etat["suivis"].values())
             print(f"Terminé : {actifs} vol(s) suivi(s), {len(self.etat['obs'])} arrivées en mémoire")
@@ -698,18 +773,35 @@ class Veille:
             if avec_decollages:
                 self.integrer(self.source("Positions en direct (décollages)", self.decollages) or [])
             self.alerter()
+            self.traiter_sol()
         finally:
             self.sauver()
 
+    def sol_rapide(self):
+        """Toutes les 10 s : avions qui s'allument ou roulent sur l'aeroport de GVA."""
+        self.now = datetime.now(UTC)
+        try:
+            avions = self.direct("point", tous=True, la=LAT, lo=LON, r=3)
+        except ErreurSource:
+            return
+        self.sol = [(a, st) for a in avions for st in [self.au_sol_gva(a)] if st]
+        if self.sol:
+            self.traiter_sol()
+            self.sauver()
+
     def boucle(self, minutes):
-        """Tour complet, puis surveillance du ciel toutes les minutes pendant la duree donnee."""
+        """Tour complet, puis : le ciel toutes les minutes, l'aeroport toutes les 10 secondes."""
         fin = time.monotonic() + minutes * 60
         ok = self.tourner()
-        n = 0
-        while time.monotonic() + 70 < fin:
-            time.sleep(60)
-            n += 1
-            self.rapide(n % 5 == 0)
+        n, prochain = 0, time.monotonic() + 60
+        while time.monotonic() + 15 < fin:
+            time.sleep(10)
+            if time.monotonic() >= prochain:
+                n += 1
+                prochain += 60
+                self.rapide(n % 5 == 0)
+            else:
+                self.sol_rapide()
             ok = ok and not self.echec_envoi
         return ok
 
@@ -729,7 +821,9 @@ class Veille:
                 self.compter("adb", 2, 10**6)
                 d = self.local.replace(tzinfo=None) + timedelta(hours=24)
                 v = self.lire_adb(d, d + timedelta(hours=12))
-                return f"{len(v)} arrivées demain, modèle connu pour {sum(bool(e['type']) for e in v)}, immat pour {sum(bool(e['immat']) for e in v)}"
+                arr = [e for e in v if e["sens"] == "arrivee"]
+                return (f"{len(arr)} arrivées et {len(v) - len(arr)} départs demain, modèle connu pour "
+                        f"{sum(bool(e['type']) for e in v)}, immat pour {sum(bool(e['immat']) for e in v)}")
             voir("Programme des vols", adb)
         else:
             l.append("❌ Programme des vols : clé RAPIDAPI_KEY absente")
