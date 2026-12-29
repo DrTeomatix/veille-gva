@@ -14,11 +14,11 @@ ADB = "https://aerodatabox.p.rapidapi.com"
 AERO = "https://aeroapi.flightaware.com/aeroapi"
 SOURCES_DIRECT = [   # essayees dans l'ordre ; la derniere qui a marche passe en premier
     ("airplanes.live", "https://api.airplanes.live/v2",
-     {"point": "/point/{la}/{lo}/{r}", "callsign": "/callsign/{v}", "reg": "/reg/{v}"}),
+     {"point": "/point/{la}/{lo}/{r}", "callsign": "/callsign/{v}", "reg": "/reg/{v}", "mil": "/mil"}),
     ("adsb.lol", "https://api.adsb.lol/v2",
-     {"point": "/point/{la}/{lo}/{r}", "callsign": "/callsign/{v}", "reg": "/reg/{v}"}),
+     {"point": "/point/{la}/{lo}/{r}", "callsign": "/callsign/{v}", "reg": "/reg/{v}", "mil": "/mil"}),
     ("adsb.fi", "https://opendata.adsb.fi/api/v2",
-     {"point": "/lat/{la}/lon/{lo}/dist/{r}", "callsign": "/callsign/{v}", "reg": "/registration/{v}"}),
+     {"point": "/lat/{la}/lon/{lo}/dist/{r}", "callsign": "/callsign/{v}", "reg": "/registration/{v}", "mil": "/mil"}),
 ]
 BASE_AVIONS = "https://raw.githubusercontent.com/sdr-enthusiasts/plane-alert-db/main/plane-alert-db.csv"
 CRENEAUX = [(6, 1), (12, 1), (18, 4)]   # heure locale, nombre de tranches de 12 h
@@ -27,7 +27,8 @@ MAX_PAGES_AERO = 800                    # garde-fou mensuel FlightAware
 
 # Avions de particuliers volontairement exclus : seuls ces groupes civils comptent.
 CIV_OK = {"Historic", "Distinctive", "Da Comrade", "Ukraine", "Big Hello", "Aerobatic Teams",
-          "Dictator Alert", "Governments", "Other Air Forces", "Special Forces", "USAF"}
+          "Dictator Alert", "Governments", "Other Air Forces", "Special Forces", "USAF",
+          "Hired Gun", "You came here in that thing?", "Perfectly Serviceable Aircraft"}
 GOV_NON = {"Police Forces", "Papers Please", "Aerial Firefighter", "Flying Doctors", "Oxcart",
            "Dogs with Jobs", "Ptolemy would be proud", "Vanity Plate", "Bizjets", "UAV"}
 TAGS_NON = {"Billionaire", "Bad Human", "Too Much Money"}
@@ -186,7 +187,8 @@ class Veille:
             elif grp == "Gov" and cat not in GOV_NON:
                 genre = "État / VIP"
             elif grp == "Civ" and cat in CIV_OK:
-                genre = "État / VIP" if cat in ("Dictator Alert", "Governments") else "Avion rare"
+                genre = "État / VIP" if cat in ("Dictator Alert", "Governments") else \
+                    "Affrété (ONU, défense…)" if cat == "Hired Gun" else "Avion rare"
             else:
                 continue
             f = {"genre": genre, "op": r["$Operator"], "type": r["$Type"], "icao": r["$ICAO Type"],
@@ -234,6 +236,9 @@ class Veille:
         if not any(g == "Militaire" for g, _ in out) and (
                 ev.get("mil") or (ind and ind[1] in self.cfg["indicatifs_militaires"])):
             out.append(("Militaire", ev.get("indicatif") or ""))
+        special = self.cfg.get("indicatifs_speciaux", {}).get(ind[1]) if ind else None
+        if special and not any(g == special[0] for g, _ in out):
+            out.append((special[0], f"{special[1]} ({ev.get('indicatif')})"))
         if norm(ev.get("immat")) in self.livrees:
             out.append(("Livrée spéciale", self.livrees[norm(ev["immat"])]))
         if icao in self.cfg["types_rares_icao"] or any(
@@ -411,7 +416,7 @@ class Veille:
         if not ok:
             raise ErreurSource(", ".join(erreurs))
         self.etat["direct_ok"] = ok[0]
-        if tous:
+        if tous and quoi == "point":
             self.reseaux = ok
         return list(fusion.values())
 
@@ -473,7 +478,8 @@ class Veille:
 
     def lire_autour(self):
         evs, self.sol = [], []
-        for a in self.direct("point", tous=True, la=LAT, lo=LON, r=250):
+        self.vus = self.direct("point", tous=True, la=LAT, lo=LON, r=250)
+        for a in self.vus:
             statut = self.au_sol_gva(a)
             if statut:
                 self.sol.append((a, statut))
@@ -491,6 +497,49 @@ class Veille:
                         "type": a.get("desc") or a.get("t"), "mil": bool(int(a.get("dbFlags") or 0) & 1),
                         "eta": p["eta"].isoformat(), "alt": p["alt"], "dist": p["dist"], "gs": p["gs"], "decolle": True,
                         "probable": True})
+        return evs
+
+    def lire_loin(self):
+        """Avions militaires partout en Europe, et avions speciaux jusqu'a 250 NM, qui filent droit
+        vers GVA : signales des qu'ils sont vus deux fois de suite en se rapprochant."""
+        avions = {(a.get("hex") or "").lower(): a for a in getattr(self, "vus", [])}
+        try:
+            for a in self.direct("mil", tous=True):
+                avions.setdefault((a.get("hex") or "").lower(), a)
+        except ErreurSource:
+            if not avions:
+                raise
+        loin, evs = self.etat.setdefault("loin", {}), []
+        en_attente = {(s.get("hex") or "").lower(): s for s in self.etat["suivis"].values()
+                      if s.get("lointain") and not s.get("confirme") and not s.get("fini")}
+        for h, a in avions.items():
+            p = self.position(a)
+            if not h or not p or a.get("track") is None:
+                continue
+            ecart = abs((a["track"] - cap_vers_gva(p["la"], p["lo"]) + 180) % 360 - 180)
+            if h in en_attente and ecart > 50 and p["dist"] > 30:
+                en_attente[h]["devie"] = True             # il a tourne : finalement pas pour GVA
+                continue
+            cote = p["dist"] * math.sin(math.radians(min(ecart, 90)))
+            if not 150 <= p["dist"] <= 1300 or p["alt"] < 5000 or ecart > 20 or cote > 25:
+                loin.pop(h, None)
+                continue
+            ind = (a.get("flight") or "").strip()
+            ev = {"id": f"{h.upper()}|{p['eta'].astimezone(TZ):%Y-%m-%d}", "src": "loin", "vol": ind or None,
+                  "indicatif": ind or None, "immat": a.get("r"), "hex": h, "icao": a.get("t"),
+                  "type": a.get("desc") or a.get("t"), "mil": bool(int(a.get("dbFlags") or 0) & 1),
+                  "eta": p["eta"].isoformat(), "alt": p["alt"], "dist": p["dist"], "gs": p["gs"],
+                  "decolle": True, "probable": True, "lointain": True}
+            if not self.raisons(dict(ev)):
+                continue
+            avant = loin.get(h)
+            loin[h] = [p["dist"], self.now.isoformat()]
+            if not avant or avant[0] - p["dist"] < 2 or self.now - temps(avant[1]) > timedelta(minutes=15):
+                continue                                  # attendre une 2e position, plus proche
+            dest = self.destination(ind)
+            if dest and dest != "LSGG":
+                continue
+            evs.append(ev)
         return evs
 
     def suivre_en_vol(self):
@@ -548,6 +597,8 @@ class Veille:
                 if ev.get(c) is not None and not (c == "type" and s.get("type") and ev["src"] != s["src"]):
                     s[c] = ev[c]
             s["annule"] = ev.get("annule", False)
+            if ev["src"] == "live" and s.get("lointain"):
+                s["confirme"] = True
             s["decolle"] = s.get("decolle") or ev.get("decolle", False)
             if not (ev["src"] == "adb" and s.get("vu")):
                 s["eta"] = ev["eta"]
@@ -567,12 +618,17 @@ class Veille:
             e = s.get("envoi")
             if e is None:
                 titre = "🛫 DÉPART PRÉVU DE GVA" if s.get("sens") == "depart" else \
+                    "🔭 SE DIRIGE VERS GVA (encore loin, à confirmer)" if s.get("lointain") else \
                     "🟢 EN VOL VERS GVA" if s.get("decolle") else "📅 PRÉVU À GVA"
                 if eta <= self.now or s.get("annule"):
                     s["fini"] = True
                     continue
             elif s.get("annule"):
                 titre = "❌ ANNULÉ"
+            elif s.get("devie") and not e.get("devie"):
+                titre = "↪️ FINALEMENT PAS POUR GVA (il a changé de cap)"
+            elif s.get("confirme") and not e.get("confirme"):
+                titre = "🟢 CONFIRMÉ : EN APPROCHE DE GVA"
             elif s.get("normal"):
                 titre = "↩️ PLUS SPÉCIAL : l'avion prévu a changé"
             elif eta < self.now - timedelta(minutes=30):
@@ -590,7 +646,9 @@ class Veille:
             if not titre:
                 continue
             if self.envoyer(titre, s, eta, depart):
+                s["fini"] = s.get("fini") or bool(s.get("devie"))
                 s["envoi"] = {"eta": s["eta"], "immat": s.get("immat"), "decolle": bool(s.get("decolle")),
+                              "confirme": bool(s.get("confirme")), "devie": bool(s.get("devie")),
                               "quand": self.now.isoformat(),
                               "rappel": bool(e and e["rappel"]) or depart - timedelta(minutes=45) <= self.now}
                 if s.get("annule") or s.get("normal"):
@@ -645,7 +703,9 @@ class Veille:
             return "\n".join(l)
         l.append(f"📈 Altitude : {s['alt']:,} ft, à {s['dist']} NM, {s['gs']} kt".replace(",", "'", 1)
                  if s.get("alt") is not None else "📈 Altitude : pas encore de position reçue")
-        if s.get("probable"):
+        if s.get("lointain") and not s.get("confirme"):
+            l.append("❔ Destination devinée d'après son cap : il vole droit vers Genève")
+        elif s.get("probable"):
             l.append("❔ Destination devinée d'après la trajectoire")
         if lien:
             l.append(lien)
@@ -802,6 +862,8 @@ class Veille:
         lim = (self.local - timedelta(days=3)).strftime("%Y-%m-%d")
         self.etat["creneaux"] = {k: v for k, v in self.etat["creneaux"].items() if k[:10] >= lim}
         self.etat["routes"] = {k: v for k, v in self.etat.get("routes", {}).items() if v[1] == f"{self.local:%Y-%m-%d}"}
+        self.etat["loin"] = {k: v for k, v in self.etat.get("loin", {}).items()
+                             if temps(v[1]) > self.now - timedelta(hours=1)}
         mois = f"{self.local:%Y-%m}"
         self.etat["compteurs"] = {k: v for k, v in self.etat["compteurs"].items() if k.endswith(mois)}
 
@@ -817,6 +879,7 @@ class Veille:
             self.integrer(self.programme())
             self.integrer(self.plans_de_vol())
             self.integrer(self.source("Positions en direct", self.lire_autour) or [])
+            self.integrer(self.source("Militaires en Europe", self.lire_loin) or [])
             self.source("Positions en direct (suivi)", self.suivre_en_vol)
             self.integrer(self.source("Positions en direct (décollages)", self.decollages) or [])
             self.alerter()
@@ -828,11 +891,13 @@ class Veille:
             self.sauver()
         return not self.echec_envoi
 
-    def rapide(self, avec_decollages):
+    def rapide(self, avec_decollages, avec_loin=True):
         """Passage court entre deux tours complets : positions en direct seulement."""
         self.now = datetime.now(UTC)
         try:
             self.integrer(self.source("Positions en direct", self.lire_autour) or [])
+            if avec_loin:
+                self.integrer(self.source("Militaires en Europe", self.lire_loin) or [])
             self.source("Positions en direct (suivi)", self.suivre_en_vol)
             if avec_decollages:
                 self.integrer(self.source("Positions en direct (décollages)", self.decollages) or [])
@@ -863,7 +928,7 @@ class Veille:
             if time.monotonic() >= prochain:
                 n += 1
                 prochain += 60
-                self.rapide(n % 5 == 0)
+                self.rapide(n % 5 == 0, n % 2 == 0)
             else:
                 self.sol_rapide()
             ok = ok and not self.echec_envoi
@@ -879,6 +944,7 @@ class Veille:
             except Exception as e:
                 l.append(f"❌ {nom} : {html.escape(str(e) if isinstance(e, ErreurSource) else type(e).__name__)}")
         voir("Base des avions", lambda: (self.charger_base(), f"{len(self.par_hex)} avions")[1])
+        voir("Militaires en vol (monde)", lambda: f"{len(self.direct('mil', tous=True))} avions")
         voir("Direct", lambda: f"{len(self.direct('point', tous=True, la=LAT, lo=LON, r=250))} avions autour de GVA, via {' + '.join(self.reseaux)}")
         if os.environ.get("RAPIDAPI_KEY"):
             def adb():

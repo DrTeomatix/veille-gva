@@ -168,13 +168,68 @@
     "SVF",
     "NOH",
     "DAF",
-    "NATO"
+    "NATO",
+    "SPAR",
+    "EXEC",
+    "PAT",
+    "KAF",
+    "QAF",
+    "RSF",
+    "IRL",
+    "CEF"
   ],
   "evenements": [
     {
       "nom": "WEF de Davos",
       "debut": "2027-01-18",
       "fin": "2027-01-22"
+    },
+    {
+      "nom": "Conseil des droits de l'homme de l'ONU (64e session, Palais des Nations)",
+      "debut": "2027-02-22",
+      "fin": "2027-04-02"
     }
-  ]
+  ],
+  "indicatifs_speciaux": {
+    "UNO": [
+      "Organisation internationale",
+      "Nations Unies"
+    ],
+    "RED": [
+      "Organisation internationale",
+      "CICR (Croix-Rouge)"
+    ],
+    "RXC": [
+      "Organisation internationale",
+      "FICR (Croix-Rouge)"
+    ],
+    "OAN": [
+      "Militaire",
+      "OTAN"
+    ],
+    "MMF": [
+      "Militaire",
+      "OTAN (NSPA)"
+    ],
+    "MAG": [
+      "Militaire",
+      "OTAN (AGS)"
+    ],
+    "NAG": [
+      "Militaire",
+      "OTAN (AWACS)"
+    ],
+    "KRH": [
+      "État / VIP",
+      "Vol royal britannique"
+    ],
+    "KRF": [
+      "État / VIP",
+      "Vol royal britannique"
+    ],
+    "TKF": [
+      "État / VIP",
+      "Vol royal britannique (hélicoptère)"
+    ]
+  }
 }
