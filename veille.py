@@ -596,6 +596,19 @@ class Veille:
                 if s.get("annule") or s.get("normal"):
                     s["fini"] = True
 
+    @staticmethod
+    def liens(s):
+        """Liens cliquables vers l'avion : Flightradar24 (immat ou vol) et ADS-B Exchange (position exacte)."""
+        out = []
+        immat, vol, hx = norm(s.get("immat")), norm(s.get("vol")), (s.get("hex") or "").lower()
+        if s.get("immat") and len(immat) > 3:
+            out.append(f'<a href="https://www.flightradar24.com/data/aircraft/{urllib.parse.quote(s["immat"].strip().lower())}">Flightradar24</a>')
+        elif re.match(r"[A-Z0-9]{2}[0-9]+$", vol):
+            out.append(f'<a href="https://www.flightradar24.com/data/flights/{vol.lower()}">Flightradar24</a>')
+        if re.match(r"[0-9a-f]{6}$", hx):
+            out.append(f'<a href="https://globe.adsbexchange.com/?icao={hx}">ADS-B Exchange</a>')
+        return "🗺️ Voir l'avion : " + " · ".join(out) if out else None
+
     def quand(self, d):
         l = d.astimezone(TZ)
         ecart = (l.date() - self.local.date()).days
@@ -624,13 +637,18 @@ class Veille:
         else:
             l.append(f"⚠️ Moins de {self.cfg['marge_minutes'] // 60} h : {'départ' if dep else 'arrivée'} "
                      f"dans {max(0, int((eta - self.now).total_seconds() // 60))} min")
+        lien = self.liens(s)
         if dep:
+            if lien:
+                l.append(lien)
             l.append(f"<i>Vérifié {self.quand(temps(s['verif']))}</i>")
             return "\n".join(l)
         l.append(f"📈 Altitude : {s['alt']:,} ft, à {s['dist']} NM, {s['gs']} kt".replace(",", "'", 1)
                  if s.get("alt") is not None else "📈 Altitude : pas encore de position reçue")
         if s.get("probable"):
             l.append("❔ Destination devinée d'après la trajectoire")
+        if lien:
+            l.append(lien)
         l.append(f"<i>Vérifié {self.quand(temps(s.get('vu') or s['verif']))}</i>")
         return "\n".join(l)
 
@@ -755,6 +773,8 @@ class Veille:
                 l.append(f"🛬 Vers {h(depart.get('dest') or '?')}, départ prévu {self.quand(temps(depart['eta']))}")
             l.append("📍 En mouvement sur l'aéroport : décollage probable bientôt" if statut == "roulage"
                      else "📍 Stationné, transpondeur allumé")
+            if self.liens(ev):
+                l.append(self.liens(ev))
             l.append(f"<i>Vérifié {self.quand(self.now)}</i>")
             self.envoyer_texte("\n".join(l), ev)
 
