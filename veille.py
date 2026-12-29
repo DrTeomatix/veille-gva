@@ -112,14 +112,22 @@ def meme(a, b):
     return a == b or a.startswith(b + "-") or b.startswith(a + "-")
 
 
-def distance(la, lo):
-    p1, p2 = math.radians(la), math.radians(LAT)
-    a = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(math.radians(LON - lo) / 2) ** 2
+# Aeroports proches de GVA : un avion qui vise plutot l'un d'eux n'est pas pour Geneve.
+AEROPORTS = {"LSGG": (46.2381, 6.1090), "LFLL": (45.7256, 5.0811), "LFLY": (45.7272, 4.9444),
+             "LFLP": (45.9308, 6.1064), "LFLB": (45.6381, 5.8803), "LSGS": (46.2196, 7.3268),
+             "LSZB": (46.9141, 7.4971), "LFSB": (47.5896, 7.5291), "LFLS": (45.3629, 5.3294),
+             "LIMC": (45.6306, 8.7231), "LIMF": (45.2008, 7.6497), "LSZH": (47.4647, 8.5492),
+             "LSMP": (46.8432, 6.9151), "LIMJ": (44.4133, 8.8375), "LFMN": (43.6584, 7.2159)}
+
+
+def distance(la, lo, la2=LAT, lo2=LON):
+    p1, p2 = math.radians(la), math.radians(la2)
+    a = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lo2 - lo) / 2) ** 2
     return 6880.1 * math.asin(math.sqrt(a))   # milles nautiques
 
 
-def cap_vers_gva(la, lo):
-    p1, p2, d = math.radians(la), math.radians(LAT), math.radians(LON - lo)
+def cap_vers_gva(la, lo, la2=LAT, lo2=LON):
+    p1, p2, d = math.radians(la), math.radians(la2), math.radians(lo2 - lo)
     return math.degrees(math.atan2(math.sin(d) * math.cos(p2),
                                    math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(d))) % 360
 
@@ -229,7 +237,7 @@ class Veille:
         if norm(ev.get("immat")) in self.livrees:
             out.append(("Livrée spéciale", self.livrees[norm(ev["immat"])]))
         if icao in self.cfg["types_rares_icao"] or any(
-                re.search(r"(?<![A-Za-z0-9])(?:" + p + ")", ev.get("type") or "", re.I) for p in self.cfg["types_rares"]):
+                re.search(r"(?<![A-Za-z0-9])(?:" + p + r")(?![0-9])", ev.get("type") or "", re.I) for p in self.cfg["types_rares"]):
             out.append(("Modèle rare", ev.get("type") or icao))
         ind_n, reg_n = norm(ev.get("indicatif")), norm(ev.get("immat"))
         if not out and icao in AVIONS_DE_LIGNE and reg_n and ind_n == reg_n:
@@ -416,7 +424,20 @@ class Veille:
         if vz > 300 or p["alt"] > 400 * p["dist"] + 6000:   # monte, ou trop haut pour se poser ici
             return False
         ecart = abs((a["track"] - cap_vers_gva(p["la"], p["lo"]) + 180) % 360 - 180)
-        if p["dist"] <= 30:                                   # approche finale et vent arriere
+        proche = p["dist"] <= 30
+        if not proche and p["alt"] > 330 * p["dist"] + 2000:  # trop haut pour descendre jusqu'a GVA
+            return False
+        # Un autre aeroport nettement mieux aligne et compatible avec l'altitude : l'avion va plutot la-bas.
+        if not (proche and (p["dist"] <= 12 or ecart <= 30)):
+            lim, marge = (15, 30) if proche else (25, 10)
+            for code, (la2, lo2) in AEROPORTS.items():
+                if code == "LSGG":
+                    continue
+                d2 = distance(p["la"], p["lo"], la2, lo2)
+                e2 = abs((a["track"] - cap_vers_gva(p["la"], p["lo"], la2, lo2) + 180) % 360 - 180)
+                if e2 <= lim and e2 + marge < ecart and p["alt"] <= 330 * d2 + 2000:
+                    return False
+        if proche:                                            # approche finale et vent arriere
             return p["alt"] < 13000 and ecart <= 120
         if p["dist"] <= 70:                                   # arrivees (STAR) avec virages
             return ecart <= 60 and (vz < -300 or p["alt"] < 16000)
@@ -432,6 +453,24 @@ class Veille:
             return None
         return "roulage" if gs >= 4 else "au sol"
 
+    def destination(self, indicatif):
+        """Destination OACI connue pour cet indicatif (base adsbdb), ou None. Garde en memoire 1 jour."""
+        ind = norm(indicatif)
+        if not re.match(r"[A-Z]{3}[0-9]", ind):
+            return None                       # vols prives ou militaires : pas de route publiee
+        routes, jour = self.etat.setdefault("routes", {}), f"{self.local:%Y-%m-%d}"
+        if ind in routes and routes[ind][1] == jour:
+            return routes[ind][0]
+        try:
+            code, corps = http(f"https://api.adsbdb.com/v0/callsign/{ind}")
+            fr = json.loads(corps or b"{}").get("response") if code == 200 else None
+            dest = ((fr or {}).get("flightroute") or {}).get("destination", {}).get("icao_code") \
+                if isinstance(fr, dict) else None
+        except (ErreurSource, ValueError, AttributeError):
+            return None                       # source indisponible : on ne tranche pas
+        routes[ind] = [dest, jour]
+        return dest
+
     def lire_autour(self):
         evs, self.sol = [], []
         for a in self.direct("point", tous=True, la=LAT, lo=LON, r=250):
@@ -443,6 +482,10 @@ class Veille:
             if not p or not self.vers_gva(a, p):
                 continue
             ind = (a.get("flight") or "").strip()
+            if p["dist"] > 15:
+                dest = self.destination(ind)
+                if dest and dest != "LSGG":
+                    continue                  # route connue vers un autre aeroport
             evs.append({"id": f"{a['hex'].upper()}|{p['eta'].astimezone(TZ):%Y-%m-%d}", "src": "live", "vol": ind or None,
                         "indicatif": ind or None, "immat": a.get("r"), "hex": a["hex"], "icao": a.get("t"),
                         "type": a.get("desc") or a.get("t"), "mil": bool(int(a.get("dbFlags") or 0) & 1),
@@ -738,6 +781,7 @@ class Veille:
                                 if temps(a["eta"]) > self.now - timedelta(hours=12)}
         lim = (self.local - timedelta(days=3)).strftime("%Y-%m-%d")
         self.etat["creneaux"] = {k: v for k, v in self.etat["creneaux"].items() if k[:10] >= lim}
+        self.etat["routes"] = {k: v for k, v in self.etat.get("routes", {}).items() if v[1] == f"{self.local:%Y-%m-%d}"}
         mois = f"{self.local:%Y-%m}"
         self.etat["compteurs"] = {k: v for k, v in self.etat["compteurs"].items() if k.endswith(mois)}
 
