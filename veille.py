@@ -135,6 +135,7 @@ class Veille:
             self.etat.setdefault(k, {})
         self.par_hex, self.par_immat = {}, {}
         self.echec_envoi = False
+        self.bloques, self.reseaux = set(), []
 
     @property
     def local(self):
@@ -370,21 +371,36 @@ class Veille:
         return {"alt": int(alt), "dist": round(d), "gs": round(a["gs"]), "la": a["lat"], "lo": a["lon"],
                 "eta": self.now + timedelta(minutes=d / a["gs"] * 60 + 8)}
 
-    def direct(self, quoi, **champs):
-        """Interroge la premiere source de positions qui repond."""
+    def direct(self, quoi, tous=False, **champs):
+        """Positions en direct. tous=True : combine tous les reseaux qui repondent (un avion vu
+        par un seul reseau n'est pas perdu). Sinon : premier reseau qui voit l'avion cherche."""
         ordre = sorted(SOURCES_DIRECT, key=lambda x: x[0] != self.etat.get("direct_ok"))
-        erreurs = []
-        for i, (nom, base, chemins) in enumerate(ordre):
-            if i:
-                time.sleep(1.1)
+        erreurs, fusion, ok = [], {}, []
+        for nom, base, chemins in ordre:
+            if nom in self.bloques:
+                continue
             try:
                 j = get_json(base + chemins[quoi].format(**champs))
             except ErreurSource as e:
                 erreurs.append(f"{nom} {e}")
+                if "403" in str(e) or "401" in str(e):
+                    self.bloques.add(nom)          # refuse : on ne reessaie pas pendant ce passage
                 continue
-            self.etat["direct_ok"] = nom
-            return j.get("ac") or j.get("aircraft") or []
-        raise ErreurSource(", ".join(erreurs))
+            ok.append(nom)
+            ac = j.get("ac") or j.get("aircraft") or []
+            if not tous and ac:
+                self.etat["direct_ok"] = nom
+                return ac
+            for a in ac:
+                h = (a.get("hex") or "").lower()
+                if h and (h not in fusion or (a.get("seen_pos") or 99) < (fusion[h].get("seen_pos") or 99)):
+                    fusion[h] = a
+        if not ok:
+            raise ErreurSource(", ".join(erreurs))
+        self.etat["direct_ok"] = ok[0]
+        if tous:
+            self.reseaux = ok
+        return list(fusion.values())
 
     @staticmethod
     def vers_gva(a, p):
@@ -403,7 +419,7 @@ class Veille:
 
     def lire_autour(self):
         evs = []
-        for a in self.direct("point", la=LAT, lo=LON, r=250):
+        for a in self.direct("point", tous=True, la=LAT, lo=LON, r=250):
             p = self.position(a)
             if not p or not self.vers_gva(a, p):
                 continue
@@ -707,7 +723,7 @@ class Veille:
             except Exception as e:
                 l.append(f"❌ {nom} : {html.escape(str(e) if isinstance(e, ErreurSource) else type(e).__name__)}")
         voir("Base des avions", lambda: (self.charger_base(), f"{len(self.par_hex)} avions")[1])
-        voir("Direct", lambda: f"{len(self.direct('point', la=LAT, lo=LON, r=250))} avions autour de GVA, via {self.etat['direct_ok']}")
+        voir("Direct", lambda: f"{len(self.direct('point', tous=True, la=LAT, lo=LON, r=250))} avions autour de GVA, via {' + '.join(self.reseaux)}")
         if os.environ.get("RAPIDAPI_KEY"):
             def adb():
                 self.compter("adb", 2, 10**6)
