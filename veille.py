@@ -485,6 +485,8 @@ class Veille:
                 self.sol.append((a, statut))
                 continue
             p = self.position(a)
+            if p and self.vers_gva(a, p):
+                self.noter_piste(a, p)
             if not p or not self.vers_gva(a, p):
                 continue
             ind = (a.get("flight") or "").strip()
@@ -541,6 +543,76 @@ class Veille:
                 continue
             evs.append(ev)
         return evs
+
+    def meteo(self):
+        """Vent et piste en service a GVA (METAR), garde 20 min. Piste vue sur les atterrissages
+        recents en priorite, sinon deduite du vent."""
+        m = self.etat.get("meteo") or {}
+        if not m or self.now - temps(m["quand"]) > timedelta(minutes=20):
+            try:
+                j = get_json("https://aviationweather.gov/api/data/metar?ids=LSGG&format=json")
+                o = j[0] if isinstance(j, list) and j else {}
+                m = {"quand": self.now.isoformat(), "wdir": o.get("wdir"), "wspd": o.get("wspd"),
+                     "wgst": o.get("wgst"), "temp": o.get("temp"), "raw": o.get("rawOb")}
+                self.etat["meteo"] = m
+            except (ErreurSource, ValueError, KeyError, TypeError):
+                if not m:
+                    return None
+        vue = self.etat.get("piste_vue")
+        if vue and self.now - temps(vue[1]) < timedelta(minutes=40):
+            piste, comment = vue[0], "vue sur les derniers atterrissages"
+        elif isinstance(m.get("wdir"), (int, float)) and (m.get("wspd") or 0) >= 4:
+            piste = "22" if math.cos(math.radians(m["wdir"] - 224)) >= 0 else "04"
+            comment = "d'après le vent"
+        else:
+            piste, comment = "22", "probable, vent faible"
+        vent = "calme" if not m.get("wspd") else (
+            f"{'variable' if m.get('wdir') == 'VRB' else str(m.get('wdir')) + '°'} {m['wspd']} kt"
+            + (f", rafales {m['wgst']} kt" if m.get("wgst") else ""))
+        temp = f", {m['temp']:.0f} °C" if isinstance(m.get("temp"), (int, float)) else ""
+        return f"🌬️ Piste {piste} ({comment}) · vent {vent}{temp}"
+
+    def noter_piste(self, a, p):
+        """Avion en finale sur GVA : memorise la piste utilisee."""
+        if p["dist"] <= 8 and p["alt"] < 4500 and a.get("track") is not None:
+            t = a["track"] % 360
+            if abs((t - 44 + 180) % 360 - 180) <= 20:
+                self.etat["piste_vue"] = ["04", self.now.isoformat()]
+            elif abs((t - 224 + 180) % 360 - 180) <= 20:
+                self.etat["piste_vue"] = ["22", self.now.isoformat()]
+
+    def actualites(self):
+        """Toutes les 2 h : articles recents sur des visites officielles et sommets a Geneve."""
+        n = self.etat.setdefault("news", {"quand": "2000-01-01T00:00:00+00:00", "vus": {}})
+        if self.now - temps(n["quand"]) < timedelta(hours=2):
+            return
+        n["quand"] = self.now.isoformat()
+        mots = re.compile(self.cfg.get("actu_mots", r"visite|sommet|summit|délégation|chef d'État|président|premier ministre|roi |reine |prince|ministre|state visit|official visit"), re.I)
+        nouveaux = []
+        for q in self.cfg.get("actu_recherches", []):
+            url = ("https://news.google.com/rss/search?q=" + urllib.parse.quote(q + " when:3d")
+                   + "&hl=fr&gl=CH&ceid=CH:fr")
+            try:
+                code, corps = http(url)
+                if code != 200:
+                    continue
+                import xml.etree.ElementTree as ET
+                items = ET.fromstring(corps).iter("item")
+            except (ErreurSource, Exception):
+                continue
+            for it in items:
+                titre, lien = (it.findtext("title") or "").strip(), (it.findtext("link") or "").strip()
+                cle = norm(titre)[:80]
+                if not titre or cle in n["vus"] or not mots.search(titre) or not re.search(r"gen[eè]v|geneva|genf|ginevra", titre, re.I):
+                    continue
+                n["vus"][cle] = self.now.isoformat()
+                nouveaux.append((titre, lien))
+        for titre, lien in nouveaux[:5]:
+            h = lambda x: html.escape(x, quote=False)
+            self.message(f"<b>📰 À SURVEILLER À GENÈVE</b>\n{h(titre)}\n🔗 <a href=\"{h(lien)}\">Lire l'article</a>"
+                         "\n<i>Une visite ou un sommet peut amener des avions d'État ou militaires.</i>")
+        lim = (self.now - timedelta(days=10)).isoformat()
+        n["vus"] = {k: v for k, v in n["vus"].items() if v >= lim}
 
     def suivre_en_vol(self):
         """Cherche en direct les vols deja signales."""
@@ -692,6 +764,13 @@ class Veille:
                  + (" (estimée)" if s.get("probable") else ""))
         if depart > self.now:
             l.append(f"🚗 Pars avant <b>{self.quand(depart)}</b>")
+        if eta - self.now < timedelta(hours=6):
+            try:
+                mt = self.meteo()
+            except Exception:
+                mt = None
+            if mt:
+                l.append(h(mt))
         else:
             l.append(f"⚠️ Moins de {self.cfg['marge_minutes'] // 60} h : {'départ' if dep else 'arrivée'} "
                      f"dans {max(0, int((eta - self.now).total_seconds() // 60))} min")
@@ -864,6 +943,8 @@ class Veille:
         self.etat["routes"] = {k: v for k, v in self.etat.get("routes", {}).items() if v[1] == f"{self.local:%Y-%m-%d}"}
         self.etat["loin"] = {k: v for k, v in self.etat.get("loin", {}).items()
                              if temps(v[1]) > self.now - timedelta(hours=1)}
+        if self.etat.get("piste_vue") and self.now - temps(self.etat["piste_vue"][1]) > timedelta(hours=6):
+            self.etat.pop("piste_vue")
         mois = f"{self.local:%Y-%m}"
         self.etat["compteurs"] = {k: v for k, v in self.etat["compteurs"].items() if k.endswith(mois)}
 
@@ -885,6 +966,7 @@ class Veille:
             self.alerter()
             self.traiter_sol()
             self.evenements()
+            self.source("Actualités", self.actualites)
             actifs = sum(not s.get("fini") for s in self.etat["suivis"].values())
             print(f"Terminé : {actifs} vol(s) suivi(s), {len(self.etat['obs'])} arrivées en mémoire")
         finally:
@@ -945,6 +1027,7 @@ class Veille:
                 l.append(f"❌ {nom} : {html.escape(str(e) if isinstance(e, ErreurSource) else type(e).__name__)}")
         voir("Base des avions", lambda: (self.charger_base(), f"{len(self.par_hex)} avions")[1])
         voir("Militaires en vol (monde)", lambda: f"{len(self.direct('mil', tous=True))} avions")
+        voir("Météo GVA", lambda: self.meteo() or "pas de données")
         voir("Direct", lambda: f"{len(self.direct('point', tous=True, la=LAT, lo=LON, r=250))} avions autour de GVA, via {' + '.join(self.reseaux)}")
         if os.environ.get("RAPIDAPI_KEY"):
             def adb():
