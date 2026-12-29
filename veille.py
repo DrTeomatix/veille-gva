@@ -764,6 +764,9 @@ class Veille:
                  + (" (estimée)" if s.get("probable") else ""))
         if depart > self.now:
             l.append(f"🚗 Pars avant <b>{self.quand(depart)}</b>")
+        else:
+            l.append(f"⚠️ Moins de {self.cfg['marge_minutes'] // 60} h : {'départ' if dep else 'arrivée'} "
+                     f"dans {max(0, int((eta - self.now).total_seconds() // 60))} min")
         if eta - self.now < timedelta(hours=6):
             try:
                 mt = self.meteo()
@@ -771,9 +774,6 @@ class Veille:
                 mt = None
             if mt:
                 l.append(h(mt))
-        else:
-            l.append(f"⚠️ Moins de {self.cfg['marge_minutes'] // 60} h : {'départ' if dep else 'arrivée'} "
-                     f"dans {max(0, int((eta - self.now).total_seconds() // 60))} min")
         lien = self.liens(s)
         if dep:
             if lien:
