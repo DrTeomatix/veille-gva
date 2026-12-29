@@ -1,23 +1,26 @@
 name: Veille GVA
 on:
   schedule:
-    - cron: "7,22,37,52 3-22 * * *"   # heures UTC
+    - cron: "7 * * * *"   # filet de securite : relance la chaine si elle s'est arretee
   workflow_dispatch:
     inputs:
       mode:
-        description: "test = message d'essai + controle des sources"
+        description: "normal = lance la surveillance ; test = message d'essai"
         type: choice
-        options: [test, normal]
-        default: test
+        options: [normal, test]
+        default: normal
 permissions:
   contents: write
+  actions: write
 concurrency:
   group: veille-gva-${{ inputs.mode || 'normal' }}
 jobs:
   veille:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 140
     steps:
+      - name: Heure de depart
+        run: echo "DEBUT=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - name: Reprendre la memoire
         run: |
@@ -39,7 +42,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           RAPIDAPI_KEY: ${{ secrets.RAPIDAPI_KEY }}
           AEROAPI_KEY: ${{ secrets.AEROAPI_KEY }}
-        run: python3 veille.py ${{ (inputs.mode == 'test' && 'test') || 'boucle' }}
+        run: python3 veille.py ${{ (inputs.mode == 'test' && 'test') || 'boucle 115' }}
       - name: Garder la memoire
         if: always() && inputs.mode != 'test' && hashFiles('etat.json') != ''
         env:
@@ -52,3 +55,11 @@ jobs:
           tree=$(printf '100644 blob %s\tetat.json\n' "$blob" | git mktree)
           commit=$(git commit-tree "$tree" -m "memoire")
           git push --force origin "$commit:refs/heads/etat"
+      - name: Relancer la veille
+        if: always() && inputs.mode != 'test'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Si le passage a echoue tres vite, on attend 10 min pour ne pas relancer en boucle.
+          if [ $(( $(date +%s) - DEBUT )) -lt 600 ]; then sleep 600; fi
+          gh workflow run veille.yml --ref "${GITHUB_REF_NAME}" -f mode=normal
