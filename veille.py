@@ -540,9 +540,39 @@ class Veille:
         r = self.route(indicatif)
         return r.get("dest") if r else None
 
+    def adsbx(self):
+        """ADS-B Exchange (payant, via RapidAPI) : voit des avions que les reseaux gratuits ratent,
+        surtout au sol a GVA. Interroge au plus toutes les 5 min, et jamais plus de `adsbx_par_jour`
+        requetes par jour ni `adsbx_par_mois` par mois (garde-fou contre tout depassement)."""
+        cle = os.environ.get("RAPIDAPI_KEY")
+        if not cle or not self.cfg.get("adsbx", True):
+            return []
+        dernier = temps(self.etat.get("adsbx_dernier"))
+        if dernier and self.now - dernier < timedelta(minutes=self.cfg.get("adsbx_minutes", 5)):
+            return getattr(self, "adsbx_vus", [])
+        jour = self.etat.get("adsbx_jour") or ["", 0]
+        if jour[0] != f"{self.local:%Y-%m-%d}":
+            jour = [f"{self.local:%Y-%m-%d}", 0]
+        if jour[1] >= self.cfg.get("adsbx_par_jour", 280) or \
+                not self.compter("adsbx", 1, self.cfg.get("adsbx_par_mois", 8500)):
+            return []
+        jour[1] += 1
+        self.etat["adsbx_jour"], self.etat["adsbx_dernier"] = jour, self.now.isoformat()
+        j = get_json(f"https://adsbexchange-com1.p.rapidapi.com/v2/lat/{LAT}/lon/{LON}/dist/250/",
+                     {"X-RapidAPI-Key": cle, "X-RapidAPI-Host": "adsbexchange-com1.p.rapidapi.com"})
+        self.adsbx_vus = j.get("ac") or []
+        return self.adsbx_vus
+
     def lire_autour(self):
         evs, self.sol = [], []
         self.vus = self.direct("point", tous=True, la=LAT, lo=LON, r=250)
+        connus = {(a.get("hex") or "").lower() for a in self.vus}
+        try:
+            extra = self.adsbx()
+        except ErreurSource as e:
+            print("ADS-B Exchange :", e)
+            extra = []
+        self.vus += [a for a in extra if (a.get("hex") or "").lower() not in connus]
         for a in self.vus:
             statut = self.au_sol_gva(a)
             if statut:
@@ -1197,6 +1227,9 @@ class Veille:
         voir("Base des avions", lambda: (self.charger_base(), f"{len(self.par_hex)} avions")[1])
         voir("Militaires en vol (monde)", lambda: f"{len(self.direct('mil', tous=True))} avions")
         voir("Météo GVA", lambda: self.meteo() or "pas de données")
+        voir("ADS-B Exchange (payant)", lambda: f"{len(self.adsbx())} avions autour de GVA, "
+             f"{(self.etat.get('adsbx_jour') or ['', 0])[1]} requêtes aujourd'hui"
+             if os.environ.get("RAPIDAPI_KEY") else "clé absente")
         voir("Direct", lambda: f"{len(self.direct('point', tous=True, la=LAT, lo=LON, r=250))} avions autour de GVA, via {' + '.join(self.reseaux)}")
         if os.environ.get("RAPIDAPI_KEY"):
             def adb():

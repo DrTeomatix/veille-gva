@@ -242,5 +242,9 @@
     "Genf Staatsbesuch",
     "ONU Genève conférence ministérielle"
   ],
-  "annonces_devinees": false
+  "annonces_devinees": false,
+  "adsbx": true,
+  "adsbx_minutes": 5,
+  "adsbx_par_jour": 280,
+  "adsbx_par_mois": 8500
 }
