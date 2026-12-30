@@ -570,8 +570,8 @@ class Veille:
         toute la liste en 15 min environ). Des qu'un de ces avions est la ou part un vol prevu pour
         GVA (au sol, ou en route vers cet aeroport), il est annonce sur ce vol, des heures avant."""
         liste = self.immats_livrees
-        if not liste:
-            return []
+        if not liste or not self.cfg.get("annonces_devinees", False):
+            return []                         # desactive : les vols pour GVA sont suivis par leur numero
         ch = self.etat.setdefault("chasse", {"i": 0})
         i, evs = ch.get("i", 0) % len(liste), []
         ch["i"] = i + combien
@@ -590,11 +590,14 @@ class Veille:
             ind, p = (x.get("flight") or "").strip(), self.position(x)
             base = {"immat": x.get("r"), "hex": x.get("hex"), "icao": x.get("t"), "type": x.get("desc") or x.get("t")}
             rt = self.route(ind) if ind else None
-            if p and rt and rt.get("dest") == "LSGG":             # deja en route pour GVA
-                k = next((k for k, a in a_venir + [(k, a) for k, a in self.etat["a_venir"].items()]
-                          if norm(a.get("indicatif")) == norm(ind)), None)
-                a = self.etat["a_venir"].get(k, {})
-                evs.append(dict(base, id=k or f"{x['hex'].upper()}|{p['eta'].astimezone(TZ):%Y-%m-%d}",
+            # Deja en route pour GVA : seulement si ce vol est dans le programme officiel des arrivees
+            # de GVA (la base de routes publique se trompe parfois, ex. SWR32G Boston -> Zurich).
+            k = next((k for k, a in self.etat["a_venir"].items() if not k.startswith("D-")
+                      and norm(a.get("indicatif")) == norm(ind)
+                      and abs(temps(a["eta"]) - self.now) < timedelta(hours=16)), None) if ind else None
+            if p and k:
+                a = self.etat["a_venir"][k]
+                evs.append(dict(base, id=k,
                                 src="live", vol=a.get("vol") or ind, indicatif=ind, cie=a.get("cie"),
                                 cie_code=a.get("cie_code"), orig=a.get("orig"), decolle=True,
                                 eta=p["eta"].isoformat(), alt=p["alt"], dist=p["dist"], gs=p["gs"]))
@@ -830,6 +833,8 @@ class Veille:
             if genres == {"Modèle inhabituel"} and not s.get("normal") and \
                     not self.habitude(dict(s, id=s.get("id") or k))[0]:
                 s["fini"] = True
+            elif s.get("ou") and not self.cfg.get("annonces_devinees", False):
+                s["fini"] = True                      # vient d'une ancienne devinette
             elif s.get("possible") and not s.get("decolle"):
                 a = self.etat["a_venir"].get(k) or {}
                 if not self.cfg.get("annonces_devinees", False) or not a.get("type") or groupe(famille(a["type"])) != groupe(famille(s.get("type"))):
