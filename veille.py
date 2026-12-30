@@ -600,6 +600,8 @@ class Veille:
                                 eta=p["eta"].isoformat(), alt=p["alt"], dist=p["dist"], gs=p["gs"]))
                 continue
             meilleur = None
+            if not self.cfg.get("annonces_devinees", False):
+                continue                      # seulement les vols reellement en route pour GVA
             grp = groupe(famille(base["type"]))
             for k, a in (a_venir if ind else []):
                 if norm(a["indicatif"])[:3] != norm(ind)[:3]:
@@ -830,7 +832,7 @@ class Veille:
                 s["fini"] = True
             elif s.get("possible") and not s.get("decolle"):
                 a = self.etat["a_venir"].get(k) or {}
-                if not a.get("type") or groupe(famille(a["type"])) != groupe(famille(s.get("type"))):
+                if not self.cfg.get("annonces_devinees", False) or not a.get("type") or groupe(famille(a["type"])) != groupe(famille(s.get("type"))):
                     s["fini"] = True
 
     def alerter(self):
