@@ -616,6 +616,23 @@ class Veille:
         self.adsbx_vus = j.get("ac") or []
         return self.adsbx_vus
 
+    def prevu_pour(self, ind, eta):
+        """Vol du programme officiel (arrivee a GVA) qui correspond a cet avion : meme indicatif, ou
+        meme compagnie avec une heure d'arrivee a 40 min pres. (cle, vol) ou (None, None)."""
+        n = norm(ind)
+        if not re.match(r"[A-Z]{3}", n):
+            return None, None
+        meilleur = None
+        for k, a in self.etat["a_venir"].items():
+            if k.startswith("D-") or not a.get("indicatif"):
+                continue
+            ecart = abs((temps(a["eta"]) - eta).total_seconds()) / 60
+            if norm(a["indicatif"]) == n and ecart <= 240:
+                return k, a
+            if norm(a["indicatif"])[:3] == n[:3] and ecart <= 40 and (not meilleur or ecart < meilleur[0]):
+                meilleur = (ecart, k, a)
+        return (meilleur[1], meilleur[2]) if meilleur else (None, None)
+
     def lire_autour(self):
         evs, self.sol = [], []
         self.vus = self.direct("point", tous=True, la=LAT, lo=LON, r=250)
@@ -637,15 +654,18 @@ class Veille:
             if not p or not self.vers_gva(a, p):
                 continue
             ind = (a.get("flight") or "").strip()
-            if p["dist"] > 15:
-                dest = self.destination(ind)
-                if dest and dest != "LSGG":
-                    continue                  # route connue vers un autre aeroport
+            dest = self.destination(ind) if ind else None
+            if p["dist"] > 15 and dest and dest != "LSGG":
+                continue                      # route connue vers un autre aeroport
+            k, prevu = self.prevu_pour(ind, p["eta"])
             evs.append({"id": f"{a['hex'].upper()}|{p['eta'].astimezone(TZ):%Y-%m-%d}", "src": "live", "vol": ind or None,
                         "indicatif": ind or None, "immat": a.get("r"), "hex": a["hex"], "icao": a.get("t"),
                         "type": a.get("desc") or a.get("t"), "mil": bool(int(a.get("dbFlags") or 0) & 1),
                         "eta": p["eta"].isoformat(), "alt": p["alt"], "dist": p["dist"], "gs": p["gs"], "decolle": True,
-                        "probable": True, "star": sur_star(a, p)})
+                        "probable": not (prevu or dest == "LSGG"), "star": sur_star(a, p)})
+            if prevu:                         # c'est un vol du programme : arrivee a GVA certaine
+                evs[-1].update(id=k, vol=prevu.get("vol") or ind, cie=prevu.get("cie"),
+                               cie_code=prevu.get("cie_code"), orig=prevu.get("orig"), programme=True)
         return evs
 
     def chasse_livrees(self, combien=8):
@@ -901,6 +921,12 @@ class Veille:
                 s["type"], s["normal"] = ev["type"], True
             if ev.get("star"):
                 s["star"] = ev["star"]
+            if ev.get("programme") or (ev["src"] == "live" and ev.get("probable") is False):
+                s["probable"] = False
+                for c in ("vol", "cie", "cie_code", "orig"):
+                    if ev.get(c):
+                        s[c] = ev[c]
+                s["programme"] = s.get("programme") or bool(ev.get("programme"))
             for c in ("immat", "hex", "type", "icao", "orig", "alt", "dist", "gs"):
                 if ev.get(c) is not None and not (c == "type" and s.get("type") and ev["src"] != s["src"]):
                     s[c] = ev[c]
@@ -975,6 +1001,15 @@ class Veille:
             elif not e["rappel"] and depart - timedelta(minutes=45) <= self.now < depart and \
                     self.now - temps(e["quand"]) > timedelta(hours=3):
                 titre = "🚗 BIENTÔT L'HEURE DE PARTIR"
+            if not titre and e and s.get("sens") != "depart" and s.get("decolle") and s.get("alt") is not None \
+                    and not (s.get("lointain") and not s.get("confirme")):
+                reste = (eta - self.now).total_seconds() / 60
+                faits = s.setdefault("points", [])
+                dus = [x for x in (60, 30, 10) if reste <= x and x not in faits]
+                if dus:
+                    faits.extend(dus)
+                    if self.now - temps(e["quand"]) > timedelta(minutes=8) and reste > 4:
+                        titre = f"📍 ARRIVÉE DANS {int(reste)} MIN"
             if not titre:
                 continue
             if self.envoyer(titre, s, eta, depart):
@@ -1026,7 +1061,7 @@ class Veille:
         if depart > self.now:
             l.append(f"🚗 Pars avant <b>{self.quand(depart)}</b>")
         else:
-            l.append(f"⚠️ Moins de {self.cfg['marge_minutes'] // 60} h : {'départ' if dep else 'arrivée'} "
+            l.append(f"🚗 <b>PARS MAINTENANT</b> : {'départ' if dep else 'arrivée'} "
                      f"dans {max(0, int((eta - self.now).total_seconds() // 60))} min")
         if eta - self.now < timedelta(hours=6):
             try:
@@ -1046,8 +1081,12 @@ class Veille:
         if s.get("possible") and not s.get("decolle"):
             l.append(f"❔ Annoncé d'après la position de l'avion : {h(s.get('ou') or '')}. "
                      "Confirmation au décollage.")
+        if s.get("programme") or (s.get("src") == "adb" and s.get("sens") != "depart"):
+            l.append("✅ <b>Vol programmé pour Genève : arrivée certaine</b>")
         if s.get("star"):
             l.append(f"🛬 Sur une arrivée de Genève : STAR {h(s['star'])}")
+        if s.get("programme") or s.get("src") == "adb" or s.get("star"):
+            pass
         elif s.get("lointain") and not s.get("confirme"):
             l.append("❔ Destination devinée d'après son cap : il vole droit vers Genève")
         elif s.get("probable"):
