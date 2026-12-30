@@ -1158,7 +1158,13 @@ class Veille:
             depart = next((x for x in self.etat["suivis"].values() if x.get("sens") == "depart" and meme(x) and
                            abs(temps(x["eta"]) - self.now) < timedelta(hours=3)), None)
             titre = None
-            if statut == "au sol" and not e.get("sol"):
+            arrive = next((x for x in self.etat["suivis"].values() if x.get("sens") != "depart" and meme(x) and
+                           x.get("envoi") and not x.get("atterri") and
+                           self.now - timedelta(minutes=90) <= temps(x["eta"]) <= self.now + timedelta(minutes=60)), None)
+            if arrive and statut in ("au sol", "roulage"):
+                arrive["atterri"] = e["sol"] = True       # l'avion suivi vient de se poser a GVA
+                titre = "🛬 A ATTERRI À GVA"
+            elif statut == "au sol" and not e.get("sol"):
                 e["sol"] = True
                 titre = None if vient_d_arriver else "🅿️ AU SOL À GVA"
             elif statut == "roulage" and not vient_d_arriver and \
@@ -1176,7 +1182,8 @@ class Veille:
                 l.append(f"🎫 {h(ind)}")
             if depart:
                 l.append(f"🛬 Vers {h(depart.get('dest') or '?')}, départ prévu {self.quand(temps(depart['eta']))}")
-            l.append("📍 En mouvement sur l'aéroport : décollage probable bientôt" if statut == "roulage"
+            l.append("📍 Vient de se poser à Genève" if arrive else
+                     "📍 En mouvement sur l'aéroport : décollage probable bientôt" if statut == "roulage"
                      else "📍 Stationné, transpondeur allumé")
             if self.liens(ev):
                 l.append(self.liens(ev))
