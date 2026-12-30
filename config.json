@@ -1,9 +1,9 @@
 {
   "marge_minutes": 120,
-  "seuil_inhabituel": 0.1,
+  "seuil_inhabituel": 0.03,
   "historique_jours": 60,
-  "apprentissage_jours": 7,
-  "apprentissage_min": 5,
+  "apprentissage_jours": 14,
+  "apprentissage_min": 20,
   "habitudes": {},
   "types_rares": [
     "A340",

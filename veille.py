@@ -109,6 +109,25 @@ def famille(modele):
     return re.sub(r"\s+", " ", m).strip()
 
 
+def groupe(fam):
+    """Grande famille d'avion : un A319 a la place d'un A320, ou un A220-100 a la place d'un
+    A220-300, n'est PAS inhabituel. Un A350 a la place d'un A330, oui."""
+    m = (fam or "").upper()
+    if not m:
+        return None
+    regles = [(r"A3(18|19|20|21)|A2[01]N|A19N|A318|A319|A320|A321", "famille A320"),
+              (r"A220|BCS|CS[13]00|BD-?500", "A220"), (r"A330|A33\d", "A330"), (r"A340|A34\d", "A340"),
+              (r"A350|A35\w", "A350"), (r"A380|A388", "A380"), (r"A300|A306|A310", "A300/A310"),
+              (r"737|B73\d|B3[89]M", "737"), (r"747|B74\d", "747"), (r"757|B75\d", "757"),
+              (r"767|B76\d", "767"), (r"777|B77\w", "777"), (r"787|B78\w", "787"),
+              (r"E1[79][05]|E-?JET|E[79]\d|EMBRAER 1[79]|E2", "Embraer E-Jet"),
+              (r"CRJ|REGIONAL[ -]JET|CL-?600", "CRJ"), (r"ATR", "ATR"), (r"DASH ?8|DHC-?8|Q400", "Dash 8")]
+    for motif, nom in regles:
+        if re.search(motif, m):
+            return nom
+    return m
+
+
 def meme(a, b):
     return a == b or a.startswith(b + "-") or b.startswith(a + "-")
 
@@ -199,29 +218,45 @@ class Veille:
 
     # ---------- classement ----------
     def habitude(self, ev):
-        """(inhabituel ?, texte de l'habitude)"""
-        cie, fam = ev.get("cie_code"), famille(ev.get("type"))
-        if not cie or not fam or ev.get("cargo"):
+        """(inhabituel ?, texte). Inhabituel seulement si la compagnie n'amene presque jamais cette
+        grande famille d'avion a GVA (moins de 3 %), et jamais sur ce numero de vol."""
+        cie, grp = ev.get("cie_code"), groupe(famille(ev.get("type")))
+        if not cie or not grp or ev.get("cargo"):
             return False, ""
         obs = [(k, o) for k, o in self.etat["obs"].items() if o[0] == cie and k != ev["id"]]
-        jours = [k.rsplit("|", 1)[1] for k, _ in obs]
-        appris = len(obs) >= self.cfg.get("apprentissage_min", 5) and \
-            min(jours) <= (self.local - timedelta(days=self.cfg["apprentissage_jours"])).strftime("%Y-%m-%d")
-        if appris:
-            seuil = self.cfg["seuil_inhabituel"]
-            vol = [o for k, o in obs if k.split("|")[0] == ev["id"].split("|")[0]]
-            if sum(meme(o[1], fam) for _, o in obs) / len(obs) < seuil:
-                base, ou = (vol or [o for _, o in obs]), ""
-            elif len(vol) >= 5 and sum(meme(o[1], fam) for o in vol) / len(vol) < seuil:
-                base, ou = vol, " sur ce vol"
-            else:
-                return False, ""
-            top, n = Counter(o[1] for o in base).most_common(1)[0]
-            return True, f"{top}{ou} ({100 * n // len(base)} % du temps)"
-        connus = self.cfg["habitudes"].get(cie)
-        if connus and not any(fam.startswith(c) for c in connus):
-            return True, " / ".join(connus)
-        return False, ""
+        if not self.appris(obs, self.cfg.get("apprentissage_min", 20)):
+            connus = self.cfg["habitudes"].get(cie)     # habitudes saisies a la main, en attendant
+            if connus and grp not in {groupe(c) for c in connus}:
+                return True, " / ".join(connus)
+            return False, ""
+        groupes = [groupe(o[1]) for _, o in obs]
+        if sum(g == grp for g in groupes) / len(groupes) >= self.cfg["seuil_inhabituel"]:
+            return False, ""
+        num = ev["id"].split("|")[0].removeprefix("D-")
+        if any(groupe(o[1]) == grp for k, o in obs if k.split("|")[0].removeprefix("D-") == num):
+            return False, ""
+        top, n = Counter(groupes).most_common(1)[0]
+        return True, f"{top} ({100 * n // len(groupes)} % du temps)"
+
+    def appris(self, obs, mini):
+        """Assez d'historique : au moins `mini` observations et `apprentissage_jours` jours."""
+        if len(obs) < mini:
+            return False
+        debut = min(k.rsplit("|", 1)[1] for k, _ in obs)
+        return debut <= (self.local - timedelta(days=self.cfg["apprentissage_jours"])).strftime("%Y-%m-%d")
+
+    def compagnie_rare(self, ev):
+        """Compagnie jamais vue a GVA depuis le debut de l'historique (au moins 14 jours)."""
+        cie = ev.get("cie_code")
+        if not cie or ev.get("cargo"):
+            return None
+        tous = list(self.etat["obs"].items())
+        if not self.appris(tous, 200):
+            return None
+        if any(o[0] == cie and k != ev["id"] for k, o in tous):
+            return None
+        jours = (self.local.date() - datetime.strptime(min(k.rsplit("|", 1)[1] for k, _ in tous), "%Y-%m-%d").date()).days
+        return f"{ev.get('cie') or cie} : jamais vue à GVA ces {jours} derniers jours"
 
     def raisons(self, ev):
         out, icao = [], (ev.get("icao") or "").upper()
@@ -247,6 +282,9 @@ class Veille:
         ind_n, reg_n = norm(ev.get("indicatif")), norm(ev.get("immat"))
         if not out and icao in AVIONS_DE_LIGNE and reg_n and ind_n == reg_n:
             out.append(("Avion de ligne privé / VIP", ev.get("type") or icao))
+        rare = self.compagnie_rare(ev)
+        if rare:
+            out.append(("Compagnie rare à GVA", rare))
         etrange, normal = self.habitude(ev)
         if etrange:
             out.append(("Modèle inhabituel", f"d'habitude {normal}"))
@@ -675,6 +713,10 @@ class Veille:
             if not (ev["src"] == "adb" and s.get("vu")):
                 s["eta"] = ev["eta"]
             s["verif"] = self.now.isoformat()
+            if ev["src"] == s["src"] and not r and s.get("raisons") and not s.get("normal") and \
+                    all(g == "Modèle inhabituel" for g, _ in s["raisons"]):
+                s["fini"] = True                      # n'est plus considere comme inhabituel
+                continue
             if ev["src"] == s["src"] and r:
                 s["raisons"] = r
             else:
