@@ -246,5 +246,6 @@
   "adsbx": true,
   "adsbx_minutes": 5,
   "adsbx_par_jour": 280,
-  "adsbx_par_mois": 8500
+  "adsbx_par_mois": 8500,
+  "loin_max_nm": 550
 }

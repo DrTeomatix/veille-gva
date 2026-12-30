@@ -159,6 +159,57 @@ def cap_vers_gva(la, lo, la2=LAT, lo2=LON):
                                    math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(d))) % 360
 
 
+# ---------- STAR de Geneve (cartes Jeppesen 10-2 a 10-2K, coordonnees approchees) ----------
+# Chaque point : (nom, latitude, longitude, altitude max attendue a ce point en pieds).
+STAR_POINTS = {
+    "BENOT": (47.058, 7.178, 25000), "NEMOS": (46.912, 6.910, 23000), "VADAR": (46.658, 6.755, 23000),
+    "VEROX": (46.728, 6.590, 16000), "ULMES": (46.955, 7.310, 25000), "ESEVA": (46.800, 7.027, 23000),
+    "FRIBU": (46.777, 7.240, 25000), "ROMOM": (46.682, 6.980, 20000), "GG514": (46.542, 6.347, 15000),
+    "GG512": (46.398, 6.555, 15000), "SAPRE": (46.468, 6.465, 23000), "AKITO": (47.220, 6.640, 25000),
+    "GG518": (46.910, 6.235, 20000), "BOLGI": (46.670, 5.927, 15000), "LIRKO": (46.577, 5.800, 12000),
+    "DINIG": (46.493, 5.877, 24000), "SOVAD": (46.340, 6.048, 10000), "LUSAR": (46.677, 5.120, 22000),
+    "SAUNI": (46.628, 5.440, 18000), "DJL": (47.289, 5.025, 25000), "GG517": (46.952, 5.396, 20000),
+    "KINES": (45.367, 6.760, 25000), "GG519": (45.558, 6.820, 24000), "ROCCA": (45.764, 6.650, 24000),
+    "GOLEB": (46.074, 6.582, 24000), "BANKO": (45.844, 7.075, 25000), "GG520": (45.971, 6.787, 20000),
+    "BELUS": (45.698, 5.598, 18000), "RILTI": (45.780, 5.664, 18000), "CBY": (45.896, 5.761, 14000),
+    "INDIS": (46.037, 5.800, 9000), "PITOM": (46.100, 6.100, 15000), "GEVEA": (46.258, 6.140, 15000),
+    "VALBU": (46.098, 6.503, 14000), "SUVEL": (46.159, 6.364, 11000), "BIVLO": (46.200, 6.256, 10000),
+}
+STARS = {
+    "BENOT": ["BENOT", "NEMOS", "VADAR", "GG512"], "BENOT 1N/2T": ["NEMOS", "VEROX", "SAPRE"],
+    "BENOT 1N": ["NEMOS", "GG514", "SOVAD"], "ULMES": ["ULMES", "ESEVA", "VADAR", "SAPRE"],
+    "ULMES 1N": ["VADAR", "GG514"], "FRIBU": ["FRIBU", "ROMOM", "SAPRE"], "FRIBU 2P": ["ROMOM", "GG512"],
+    "AKITO": ["AKITO", "GG518", "BOLGI", "LIRKO", "DINIG", "SOVAD"], "LUSAR": ["LUSAR", "SAUNI", "LIRKO"],
+    "DIJON": ["DJL", "GG517", "LIRKO"], "KINES": ["KINES", "GG519", "ROCCA", "GOLEB", "VALBU", "SUVEL", "BIVLO"],
+    "BANKO": ["BANKO", "GG520", "GOLEB", "VALBU"], "BELUS": ["BELUS", "RILTI", "CBY", "INDIS", "GEVEA"],
+}
+
+
+def sur_star(a, p):
+    """Nom de la STAR de Geneve que l'avion est en train de suivre, ou None : il doit etre a moins de
+    4 NM d'un troncon (5 NM avant le point d'entree compris), suivre son cap a 20 degres pres, etre en
+    descente ou en palier, et pas plus haut que l'altitude attendue au point suivant + 4000 ft."""
+    if a.get("track") is None:
+        return None
+    vz = a.get("baro_rate", a.get("geom_rate")) or 0
+    if vz > 500:
+        return None
+    for nom, points in STARS.items():
+        for x, y in zip(points, points[1:]):
+            la1, lo1, _ = STAR_POINTS[x]
+            la2, lo2, alt2 = STAR_POINTS[y]
+            cap = cap_vers_gva(la1, lo1, la2, lo2)
+            if abs((a["track"] - cap + 180) % 360 - 180) > 20 or p["alt"] > alt2 + 4000:
+                continue
+            long_ = distance(la1, lo1, la2, lo2)
+            d1 = distance(la1, lo1, p["la"], p["lo"])
+            angle = math.radians(cap_vers_gva(la1, lo1, p["la"], p["lo"]) - cap)
+            le_long, a_cote = d1 * math.cos(angle), abs(d1 * math.sin(angle))
+            if -5 <= le_long <= long_ + 2 and a_cote <= 4:
+                return f"{nom} (vers {y})"
+    return None
+
+
 class Veille:
     def __init__(self, now=None):
         self.now = now or datetime.now(UTC)
@@ -477,6 +528,8 @@ class Veille:
         """Avion qui semble arriver a GVA, virages d'approche compris."""
         if p["dist"] < 3 or a.get("category") == "A7" or a.get("track") is None:
             return False
+        if p["dist"] <= 160 and sur_star(a, p):
+            return True                       # il suit une arrivee publiee de Geneve
         vz = a.get("baro_rate") or a.get("geom_rate") or 0
         if vz > 300 or p["alt"] > 400 * p["dist"] + 6000:   # monte, ou trop haut pour se poser ici
             return False
@@ -592,7 +645,7 @@ class Veille:
                         "indicatif": ind or None, "immat": a.get("r"), "hex": a["hex"], "icao": a.get("t"),
                         "type": a.get("desc") or a.get("t"), "mil": bool(int(a.get("dbFlags") or 0) & 1),
                         "eta": p["eta"].isoformat(), "alt": p["alt"], "dist": p["dist"], "gs": p["gs"], "decolle": True,
-                        "probable": True})
+                        "probable": True, "star": sur_star(a, p)})
         return evs
 
     def chasse_livrees(self, combien=8):
@@ -665,8 +718,11 @@ class Veille:
         return evs
 
     def lire_loin(self):
-        """Avions militaires partout en Europe, et avions speciaux jusqu'a 250 NM, qui filent droit
-        vers GVA : signales des qu'ils sont vus deux fois de suite en se rapprochant."""
+        """Avions militaires (et speciaux jusqu'a 250 NM) qui volent droit vers GVA, jusqu'a
+        `loin_max_nm` (550 NM, environ 1 h 15 avant l'arrivee). Pour eviter les parasites :
+        - il doit etre en croisiere ou en montee (pas en descente vers un autre aeroport) ;
+        - il doit garder le cap sur Geneve pendant au moins 8 min (3 positions qui se rapprochent) ;
+        - des qu'il tourne ou commence a descendre loin de GVA : message ↪️ et fin du suivi."""
         avions = {(a.get("hex") or "").lower(): a for a in getattr(self, "vus", [])}
         try:
             for a in self.direct("mil", tous=True):
@@ -675,6 +731,7 @@ class Veille:
             if not avions:
                 raise
         loin, evs = self.etat.setdefault("loin", {}), []
+        lmax = self.cfg.get("loin_max_nm", 550)
         en_attente = {(s.get("hex") or "").lower(): s for s in self.etat["suivis"].values()
                       if s.get("lointain") and not s.get("confirme") and not s.get("fini")}
         for h, a in avions.items():
@@ -682,11 +739,15 @@ class Veille:
             if not h or not p or a.get("track") is None:
                 continue
             ecart = abs((a["track"] - cap_vers_gva(p["la"], p["lo"]) + 180) % 360 - 180)
-            if h in en_attente and ecart > 50 and p["dist"] > 30:
-                en_attente[h]["devie"] = True             # il a tourne : finalement pas pour GVA
+            vz = a.get("baro_rate", a.get("geom_rate")) or 0
+            descend_ailleurs = vz < -800 and p["dist"] > 120 and p["alt"] < 30000
+            if h in en_attente and p["dist"] > 30 and (ecart > 35 or descend_ailleurs):
+                en_attente[h]["devie"] = True             # il tourne ou descend ailleurs : pas pour GVA
+                loin.pop(h, None)
                 continue
             cote = p["dist"] * math.sin(math.radians(min(ecart, 90)))
-            if not 150 <= p["dist"] <= 1300 or p["alt"] < 5000 or ecart > 20 or cote > 25:
+            if not 150 <= p["dist"] <= lmax or ecart > 15 or cote > 20 or descend_ailleurs \
+                    or (p["alt"] < 15000 and vz < 500):
                 loin.pop(h, None)
                 continue
             ind = (a.get("flight") or "").strip()
@@ -697,10 +758,14 @@ class Veille:
                   "decolle": True, "probable": True, "lointain": True}
             if not self.raisons(dict(ev)):
                 continue
-            avant = loin.get(h)
-            loin[h] = [p["dist"], self.now.isoformat()]
-            if not avant or avant[0] - p["dist"] < 2 or self.now - temps(avant[1]) > timedelta(minutes=15):
-                continue                                  # attendre une 2e position, plus proche
+            vues = [v for v in loin.get(h, []) if isinstance(v, list)
+                    and self.now - temps(v[1]) < timedelta(minutes=25)]
+            if vues and vues[-1][0] - p["dist"] < 1:
+                vues = []                                 # il ne se rapproche pas : on recommence
+            vues.append([p["dist"], self.now.isoformat()])
+            loin[h] = vues if len(vues) <= 6 else [vues[0]] + vues[-5:]
+            if len(vues) < 3 or self.now - temps(vues[0][1]) < timedelta(minutes=8):
+                continue                                  # attendre qu'il garde le cap au moins 8 min
             dest = self.destination(ind)
             if dest and dest != "LSGG":
                 continue
@@ -834,6 +899,8 @@ class Veille:
                 s["possible"], s["ou"] = True, ev.get("ou")
             if ev["src"] == "adb" and s["src"] == "adb" and s.get("envoi") and ev.get("type") and not r:
                 s["type"], s["normal"] = ev["type"], True
+            if ev.get("star"):
+                s["star"] = ev["star"]
             for c in ("immat", "hex", "type", "icao", "orig", "alt", "dist", "gs"):
                 if ev.get(c) is not None and not (c == "type" and s.get("type") and ev["src"] != s["src"]):
                     s[c] = ev[c]
@@ -979,7 +1046,9 @@ class Veille:
         if s.get("possible") and not s.get("decolle"):
             l.append(f"❔ Annoncé d'après la position de l'avion : {h(s.get('ou') or '')}. "
                      "Confirmation au décollage.")
-        if s.get("lointain") and not s.get("confirme"):
+        if s.get("star"):
+            l.append(f"🛬 Sur une arrivée de Genève : STAR {h(s['star'])}")
+        elif s.get("lointain") and not s.get("confirme"):
             l.append("❔ Destination devinée d'après son cap : il vole droit vers Genève")
         elif s.get("probable"):
             l.append("❔ Destination devinée d'après la trajectoire")
@@ -1139,7 +1208,7 @@ class Veille:
         self.etat["creneaux"] = {k: v for k, v in self.etat["creneaux"].items() if k[:10] >= lim}
         self.etat["routes"] = {k: v for k, v in self.etat.get("routes", {}).items() if v[1] == f"{self.local:%Y-%m-%d}"}
         self.etat["loin"] = {k: v for k, v in self.etat.get("loin", {}).items()
-                             if temps(v[1]) > self.now - timedelta(hours=1)}
+                             if v and isinstance(v[-1], list) and temps(v[-1][1]) > self.now - timedelta(hours=1)}
         if self.etat.get("piste_vue") and self.now - temps(self.etat["piste_vue"][1]) > timedelta(hours=6):
             self.etat.pop("piste_vue")
         mois = f"{self.local:%Y-%m}"
@@ -1209,7 +1278,7 @@ class Veille:
             if time.monotonic() >= prochain:
                 n += 1
                 prochain += 60
-                self.rapide(n % 5 == 0, n % 2 == 0)
+                self.rapide(n % 5 == 0, True)
             else:
                 self.sol_rapide()
             ok = ok and not self.echec_envoi
