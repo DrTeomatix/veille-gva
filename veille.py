@@ -39,6 +39,13 @@ AVIONS_DE_LIGNE = {"A318", "A319", "A320", "A321", "A19N", "A20N", "A21N", "BCS1
                    "E190", "E195", "E290", "E295", "A388"}
 
 
+# Registres utilises surtout pour les avions prives (Saint-Marin, Bermudes, Caimans, Ile de Man,
+# Aruba, Guernesey) : un avion de ligne immatricule la est presque toujours un ACJ / BBJ prive.
+REGISTRES_PRIVES = ("T7-", "VP-B", "VP-C", "VQ-B", "M-", "P4-", "2-")
+MONOCOULOIRS = {"A318", "A319", "A320", "A321", "A19N", "A20N", "A21N", "BCS1", "BCS3", "B737", "B738",
+                "B739", "B37M", "B38M", "B39M", "B752", "E190", "E195", "E290", "E295"}
+
+
 class ErreurSource(Exception):
     pass
 
@@ -281,7 +288,10 @@ class Veille:
                 re.search(r"(?<![A-Za-z0-9])(?:" + p + r")(?![0-9])", ev.get("type") or "", re.I) for p in self.cfg["types_rares"]):
             out.append(("Modèle rare", ev.get("type") or icao))
         ind_n, reg_n = norm(ev.get("indicatif")), norm(ev.get("immat"))
-        if not out and icao in AVIONS_DE_LIGNE and reg_n and ind_n == reg_n:
+        reg = (ev.get("immat") or "").strip().upper()
+        prive = reg_n and (ind_n == reg_n or reg.startswith(REGISTRES_PRIVES)
+                           or (reg.startswith("N") and icao in MONOCOULOIRS))
+        if not out and icao in AVIONS_DE_LIGNE and prive:
             out.append(("Avion de ligne privé / VIP", ev.get("type") or icao))
         rare = self.compagnie_rare(ev)
         if rare:
@@ -590,12 +600,19 @@ class Veille:
                                 eta=p["eta"].isoformat(), alt=p["alt"], dist=p["dist"], gs=p["gs"]))
                 continue
             meilleur = None
+            grp = groupe(famille(base["type"]))
             for k, a in (a_venir if ind else []):
                 if norm(a["indicatif"])[:3] != norm(ind)[:3]:
                     continue                                       # pas la meme compagnie
+                if not a.get("type") or groupe(famille(a["type"])) != grp:
+                    continue                                       # ce vol est prevu avec un autre type d'avion
                 o = self.route(a["indicatif"])
                 if not o or not isinstance(o.get("la"), (int, float)):
                     continue
+                meme_depart = sum(1 for k2, a2 in a_venir if norm(a2["indicatif"])[:3] == norm(ind)[:3]
+                                  and (self.route(a2["indicatif"]) or {}).get("orig") == o.get("orig"))
+                if meme_depart >= 3:
+                    continue                                       # base de la compagnie : trop d'avions possibles
                 eta = temps(a["eta"])
                 loin = distance(x["lat"], x["lon"], o["la"], o["lo"])
                 sur_place = loin <= 8 and (not p or p["alt"] < 3000) and eta - self.now < timedelta(hours=12)
@@ -802,7 +819,22 @@ class Veille:
                 genres = {g for g, _ in s["raisons"]}
                 s["raisons"] += [x for x in r if x[0] not in genres]
 
+    def revoir_suivis(self):
+        """Fait taire les vols signales avec d'anciennes regles qui ne tiennent plus."""
+        for k, s in self.etat["suivis"].items():
+            if s.get("fini"):
+                continue
+            genres = {g for g, _ in s.get("raisons") or []}
+            if genres == {"Modèle inhabituel"} and not s.get("normal") and \
+                    not self.habitude(dict(s, id=s.get("id") or k))[0]:
+                s["fini"] = True
+            elif s.get("possible") and not s.get("decolle"):
+                a = self.etat["a_venir"].get(k) or {}
+                if not a.get("type") or groupe(famille(a["type"])) != groupe(famille(s.get("type"))):
+                    s["fini"] = True
+
     def alerter(self):
+        self.revoir_suivis()
         for s in self.etat["suivis"].values():
             if s.get("fini"):
                 continue
