@@ -427,6 +427,8 @@ class Veille:
                 continue
             eta, essai = temps(a["eta"]), temps(a.get("essai"))
             pause = timedelta(minutes=25 if eta - self.now <= timedelta(hours=4) else 40)
+            if eta - self.now <= timedelta(hours=5) and self.fenetre_depart(a, eta):
+                pause = timedelta(minutes=4)  # il decolle en ce moment : on regarde souvent
             if self.now - timedelta(minutes=20) <= eta <= self.now + timedelta(hours=13) and \
                     not (essai and self.now - essai < pause):
                 cand.append((eta, k, a))
@@ -440,6 +442,8 @@ class Veille:
                 if p and norm(x.get("flight")) == norm(a["indicatif"]):
                     trouve = (x, p)
                     break
+            if not trouve:
+                trouve = self.trouver_au_depart(a, eta)   # indicatif different (ex. AUA15L pour OS 151)
             if not trouve or not -120 <= (trouve[1]["eta"] - eta).total_seconds() / 60 <= 300:
                 continue
             x, p = trouve
@@ -454,6 +458,46 @@ class Veille:
                         "eta": (p["eta"] if p["alt"] > 20000 or p["dist"] < 150 else eta).isoformat(),
                         "alt": p["alt"], "dist": p["dist"], "gs": p["gs"]})
         return evs
+
+    def fenetre_depart(self, a, eta):
+        """Aeroport de depart (coordonnees) si le vol est en train de decoller, sinon None. L'heure de
+        decollage est estimee d'apres l'heure d'arrivee et la distance."""
+        o = self.route(a.get("indicatif"))
+        if not o or not isinstance(o.get("la"), (int, float)):
+            return None
+        duree = timedelta(minutes=distance(o["la"], o["lo"]) / 430 * 60 + 25)
+        if eta - duree - timedelta(minutes=15) <= self.now <= eta - duree + timedelta(minutes=75):
+            return o
+        return None
+
+    def trouver_au_depart(self, a, eta):
+        """Quand l'indicatif reel differe du numero de vol, cherche l'avion de la compagnie qui vient
+        de decoller de l'aeroport de depart en direction de Geneve, a l'heure prevue."""
+        o = self.fenetre_depart(a, eta)
+        if not o:
+            return None
+        cie = norm(a["indicatif"])[:3]
+        bons = []
+        for x in self.direct("point", tous=True, la=o["la"], lo=o["lo"], r=80):
+            p = self.position(x)
+            ind = norm(x.get("flight"))
+            if not p or not ind.startswith(cie) or ind == norm(a["indicatif"]):
+                continue
+            if distance(o["la"], o["lo"], p["la"], p["lo"]) > 80 or x.get("track") is None:
+                continue
+            ecart = abs((x["track"] - cap_vers_gva(p["la"], p["lo"]) + 180) % 360 - 180)
+            arrivee = self.now + timedelta(minutes=p["dist"] / 440 * 60 + 15)   # a vitesse de croisiere
+            if ecart > 35 or abs((arrivee - eta).total_seconds()) / 60 > 45:
+                continue
+            dest = self.destination(ind)
+            if dest and dest != "LSGG":
+                continue
+            bons.append((dest == "LSGG", x, p))
+        surs = [b for b in bons if b[0]]
+        if len(surs) == 1 or (len(bons) == 1):
+            _, x, p = (surs or bons)[0]
+            return x, p
+        return None                           # plusieurs possibles : on attend qu'ils se separent
 
     def lire_aero(self):
         q = urllib.parse.urlencode({"type": "General_Aviation", "max_pages": 3})
@@ -674,8 +718,8 @@ class Veille:
         toute la liste en 15 min environ). Des qu'un de ces avions est la ou part un vol prevu pour
         GVA (au sol, ou en route vers cet aeroport), il est annonce sur ce vol, des heures avant."""
         liste = self.immats_livrees
-        if not liste or not self.cfg.get("annonces_devinees", False):
-            return []                         # desactive : les vols pour GVA sont suivis par leur numero
+        if not liste:
+            return []
         ch = self.etat.setdefault("chasse", {"i": 0})
         i, evs = ch.get("i", 0) % len(liste), []
         ch["i"] = i + combien
@@ -694,17 +738,13 @@ class Veille:
             ind, p = (x.get("flight") or "").strip(), self.position(x)
             base = {"immat": x.get("r"), "hex": x.get("hex"), "icao": x.get("t"), "type": x.get("desc") or x.get("t")}
             rt = self.route(ind) if ind else None
-            # Deja en route pour GVA : seulement si ce vol est dans le programme officiel des arrivees
-            # de GVA (la base de routes publique se trompe parfois, ex. SWR32G Boston -> Zurich).
-            k = next((k for k, a in self.etat["a_venir"].items() if not k.startswith("D-")
-                      and norm(a.get("indicatif")) == norm(ind)
-                      and abs(temps(a["eta"]) - self.now) < timedelta(hours=16)), None) if ind else None
-            if p and k:
-                a = self.etat["a_venir"][k]
-                evs.append(dict(base, id=k,
-                                src="live", vol=a.get("vol") or ind, indicatif=ind, cie=a.get("cie"),
-                                cie_code=a.get("cie_code"), orig=a.get("orig"), decolle=True,
-                                eta=p["eta"].isoformat(), alt=p["alt"], dist=p["dist"], gs=p["gs"]))
+            vol = self.vol_en_cours(x, p) if p else None
+            if vol:                                                # il vole en ce moment vers GVA
+                k, a = vol
+                evs.append(dict(base, id=k, src="live", vol=a.get("vol") or ind, indicatif=a.get("indicatif") or ind,
+                                cie=a.get("cie"), cie_code=a.get("cie_code"), orig=a.get("orig"), decolle=True,
+                                programme=True, eta=p["eta"].isoformat() if p["alt"] > 20000 else a["eta"],
+                                alt=p["alt"], dist=p["dist"], gs=p["gs"]))
                 continue
             meilleur = None
             if not self.cfg.get("annonces_devinees", False):
@@ -737,6 +777,37 @@ class Veille:
                                 cie=a.get("cie"), cie_code=a.get("cie_code"), orig=a.get("orig"),
                                 eta=a["eta"], possible=True, ou=ou))
         return evs
+
+    def vol_en_cours(self, x, p):
+        """Vol du programme pour GVA que cet avion est en train de faire, ou None. Sur a coup sur :
+        meme compagnie, meme type d'avion, heure d'arrivee coherente (45 min pres), cap vers Geneve,
+        et l'avion se trouve sur le trajet entre l'aeroport de depart de ce vol et Geneve."""
+        ind = norm(x.get("flight"))
+        if not re.match(r"[A-Z]{3}", ind) or x.get("track") is None:
+            return None
+        ecart = abs((x["track"] - cap_vers_gva(p["la"], p["lo"]) + 180) % 360 - 180)
+        if ecart > 35:
+            return None
+        arrivee = self.now + timedelta(minutes=p["dist"] / 440 * 60 + 15)
+        grp = groupe(famille(x.get("desc") or x.get("t")))
+        bons = []
+        for k, a in self.etat["a_venir"].items():
+            if k.startswith("D-") or not a.get("indicatif") or norm(a["indicatif"])[:3] != ind[:3]:
+                continue
+            if abs((temps(a["eta"]) - arrivee).total_seconds()) / 60 > 45:
+                continue
+            if a.get("type") and grp and groupe(famille(a["type"])) != grp:
+                continue
+            if norm(a["indicatif"]) != ind:
+                o = self.route(a["indicatif"])
+                if not o or not isinstance(o.get("la"), (int, float)):
+                    continue
+                total = distance(o["la"], o["lo"])
+                via = distance(o["la"], o["lo"], p["la"], p["lo"]) + p["dist"]
+                if via > total * 1.15 + 20:
+                    continue                  # pas sur le trajet de ce vol
+            bons.append((k, a))
+        return bons[0] if len(bons) == 1 else None
 
     def lire_loin(self):
         """Avions militaires (et speciaux jusqu'a 250 NM) qui volent droit vers GVA, jusqu'a
