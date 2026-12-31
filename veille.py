@@ -222,7 +222,7 @@ class Veille:
             self.etat.setdefault(k, {})
         self.par_hex, self.par_immat = {}, {}
         self.echec_envoi = False
-        self.bloques, self.reseaux = set(), []
+        self.bloques, self.reseaux, self.en_pause, self.tour_reseau = set(), [], {}, 0
 
     @property
     def local(self):
@@ -238,6 +238,9 @@ class Veille:
             return r
         except (ErreurSource, KeyError, TypeError, ValueError, AttributeError) as e:
             detail = str(e) if isinstance(e, ErreurSource) else f"format inattendu ({type(e).__name__})"
+            if isinstance(e, ErreurSource) and all("429" in x or "en pause" in x for x in detail.split(", ")):
+                print(f"{nom} : trop de requetes, on ralentit ({detail})")
+                return None                   # simple limite de debit : pas une panne
             n = self.etat["pannes"][nom] = self.etat["pannes"].get(nom, 0) + 1
             print(f"{nom} : {detail}")
             if n == 3:
@@ -433,7 +436,7 @@ class Veille:
                     not (essai and self.now - essai < pause):
                 cand.append((eta, k, a))
         evs = []
-        for eta, k, a in sorted(cand)[:30]:
+        for eta, k, a in sorted(cand)[:12]:
             a["essai"] = self.now.isoformat()
             time.sleep(1.1)
             trouve = None
@@ -540,10 +543,16 @@ class Veille:
     def direct(self, quoi, tous=False, **champs):
         """Positions en direct. tous=True : combine tous les reseaux qui repondent (un avion vu
         par un seul reseau n'est pas perdu). Sinon : premier reseau qui voit l'avion cherche."""
-        ordre = sorted(SOURCES_DIRECT, key=lambda x: x[0] != self.etat.get("direct_ok"))
+        # Repartit les requetes entre les reseaux (chacun limite le nombre d'appels par minute).
+        self.tour_reseau += 1
+        ordre = SOURCES_DIRECT[self.tour_reseau % len(SOURCES_DIRECT):] + SOURCES_DIRECT[:self.tour_reseau % len(SOURCES_DIRECT)]
         erreurs, fusion, ok = [], {}, []
+        maintenant = time.monotonic()
         for nom, base, chemins in ordre:
             if nom in self.bloques:
+                continue
+            if self.en_pause.get(nom, 0) > maintenant:
+                erreurs.append(f"{nom} en pause")
                 continue
             try:
                 j = get_json(base + chemins[quoi].format(**champs))
@@ -551,6 +560,8 @@ class Veille:
                 erreurs.append(f"{nom} {e}")
                 if "403" in str(e) or "401" in str(e):
                     self.bloques.add(nom)          # refuse : on ne reessaie pas pendant ce passage
+                elif "429" in str(e):
+                    self.en_pause[nom] = maintenant + 90   # trop de requetes : on le laisse souffler 90 s
                 continue
             ok.append(nom)
             ac = j.get("ac") or j.get("aircraft") or []
@@ -713,7 +724,7 @@ class Veille:
                                cie_code=prevu.get("cie_code"), orig=prevu.get("orig"), programme=True)
         return evs
 
-    def chasse_livrees(self, combien=8):
+    def chasse_livrees(self, combien=4):
         """Cherche les avions en livree speciale partout dans le monde (quelques-uns a chaque minute,
         toute la liste en 15 min environ). Des qu'un de ces avions est la ou part un vol prevu pour
         GVA (au sol, ou en route vers cet aeroport), il est annonce sur ce vol, des heures avant."""
@@ -1378,7 +1389,7 @@ class Veille:
         """Toutes les 10 s : avions qui s'allument ou roulent sur l'aeroport de GVA."""
         self.now = datetime.now(UTC)
         try:
-            avions = self.direct("point", tous=True, la=LAT, lo=LON, r=3)
+            avions = self.direct("point", la=LAT, lo=LON, r=3)
         except ErreurSource:
             return
         self.sol = [(a, st) for a in avions for st in [self.au_sol_gva(a)] if st]
