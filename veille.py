@@ -340,8 +340,9 @@ class Veille:
             out.append(("Modèle rare", ev.get("type") or icao))
         ind_n, reg_n = norm(ev.get("indicatif")), norm(ev.get("immat"))
         reg = (ev.get("immat") or "").strip().upper()
-        prive = reg_n and (ind_n == reg_n or reg.startswith(REGISTRES_PRIVES)
-                           or (reg.startswith("N") and icao in MONOCOULOIRS))
+        compagnie = reg.startswith(tuple(self.cfg.get("immats_compagnies", [])))
+        prive = reg_n and (reg.startswith(REGISTRES_PRIVES) or (reg.startswith("N") and icao in MONOCOULOIRS)
+                           or (ind_n == reg_n and not compagnie and not ev.get("au_sol")))
         if not out and icao in AVIONS_DE_LIGNE and prive:
             out.append(("Avion de ligne privé / VIP", ev.get("type") or icao))
         rare = self.compagnie_rare(ev)
@@ -1184,7 +1185,7 @@ class Veille:
             ind = (a.get("flight") or "").strip()
             ev = {"id": f"S-{a['hex'].upper()}", "src": "sol", "vol": ind or None, "indicatif": ind or None,
                   "immat": a.get("r"), "hex": a["hex"], "icao": a.get("t"), "type": a.get("desc") or a.get("t"),
-                  "eta": self.now.isoformat()}
+                  "eta": self.now.isoformat(), "au_sol": True}
             r = self.raisons(ev)
             if not r:
                 continue

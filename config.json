@@ -247,5 +247,27 @@
   "adsbx_minutes": 5,
   "adsbx_par_jour": 280,
   "adsbx_par_mois": 8500,
-  "loin_max_nm": 550
+  "loin_max_nm": 550,
+  "immats_compagnies": [
+    "HB-AW",
+    "HB-JX",
+    "HB-J",
+    "HB-I",
+    "OE-I",
+    "OE-L",
+    "G-EZ",
+    "G-UZ",
+    "D-A",
+    "EI-",
+    "F-G",
+    "F-H",
+    "I-",
+    "EC-",
+    "CS-T",
+    "PH-",
+    "OO-S",
+    "SE-",
+    "LN-",
+    "OY-"
+  ]
 }
